@@ -417,14 +417,19 @@ export function AppShell({ children }: { children: ReactNode }) {
         p_hospital_id: newRole === "super_admin" ? null : (newHospitalId || null),
       });
       if (!error && data?.success) {
-        window.location.reload();
+        try {
+          localStorage.removeItem("cf_user");
+        } catch {
+          // ignore storage errors
+        }
+        window.location.assign("/app");
       } else {
         setSwitching(false);
         alert("Failed to switch role: " + (error?.message || data?.error || "Unknown error"));
       }
-    } catch (e: any) {
+    } catch (e: unknown) {
       setSwitching(false);
-      alert("Failed to switch role: " + (e?.message || "Unknown error"));
+      alert("Failed to switch role: " + (e instanceof Error ? e.message : "Unknown error"));
     }
   };
 
