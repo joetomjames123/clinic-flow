@@ -9,7 +9,14 @@ import { Textarea } from "@/components/ui/textarea";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { useAuth, type Role } from "@/lib/auth";
-import { useWorkspaceData, type StaffMember, evaluateStaffInviteStatus } from "@/lib/workspace-data";
+import {
+  useWorkspaceData,
+  type StaffMember,
+  dedupeStaffMembers,
+  evaluateStaffInviteStatus,
+  getStaffEmailRoleClinicKey,
+  getStaffMemberKey,
+} from "@/lib/workspace-data";
 import { UserMinus, UserPlus, Eye, EyeOff, Building2, ShieldCheck, Stethoscope, UserCog, Mail, Phone, Trash2, RotateCw, Send, CheckSquare, AlertTriangle, CheckCircle2, Check, Copy, KeyRound, Pencil, Search } from "lucide-react";
 import { toast } from "sonner";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -96,9 +103,10 @@ function UsersPage() {
 
   const allUsers = useMemo(() => {
     const map = new Map<string, StaffMember>();
-    
+
     // Add active / invited / expired staff members
     const validClinicsSet = new Set(clinics.map(c => c.id).concat(clinics.map(c => c.shortId).filter((id): id is string => Boolean(id))));
+    const visibleStaff: StaffMember[] = [];
     staffMembers.forEach(m => {
       const isSuperAdminMember = m.role === "super_admin";
       if (isSuperAdminMember && user?.role !== "super_admin") return;
@@ -106,50 +114,39 @@ function UsersPage() {
       const evalResult = evaluateStaffInviteStatus(m);
       if (evalResult.shouldAutoDelete) return;
       if (isClinicalAdmin && (evalResult.isExpired || evalResult.status === "Expired" || m.status === "Expired")) return;
-      const effectiveMember = {
+      const effectiveMember: StaffMember = {
         ...m,
         ...(isSuperAdminMember ? { clinicId: null } : {}),
         ...(evalResult.status === "Expired" && m.status !== "Expired"
           ? { status: "Expired" as const }
           : {}),
       };
+      visibleStaff.push(effectiveMember);
+    });
 
-      // If a member with the same email and role already exists, don't duplicate
-      if (effectiveMember.email) {
-        const existingByEmail = Array.from(map.values()).find(
-          (existing) =>
-            existing.role === effectiveMember.role &&
-            existing.email?.toLowerCase() === effectiveMember.email.toLowerCase(),
-        );
-        if (existingByEmail) {
-          // Keep active/newer entry or replace if current is more informative
-          return;
-        }
-      }
-
-      map.set(`${effectiveMember.id}-${effectiveMember.role}`, effectiveMember);
+    const seenEmailRoleClinics = new Set<string>();
+    dedupeStaffMembers(visibleStaff).forEach((member) => {
+      map.set(getStaffMemberKey(member), member);
+      const emailKey = getStaffEmailRoleClinicKey(member);
+      if (emailKey) seenEmailRoleClinics.add(emailKey);
     });
 
     // Ensure receptionists are represented in allUsers
     receptionists.forEach((r) => {
       if (!r.clinicId || !validClinicsSet.has(r.clinicId)) return;
-      const key = `${r.id}-receptionist`;
-      const emailMatch = r.email
-        ? Array.from(map.values()).some(
-            (m) => m.role === "receptionist" && m.email?.toLowerCase() === r.email.toLowerCase()
-          )
-        : false;
-      if (!map.has(key) && !emailMatch) {
-        const staffObj: StaffMember = {
-          id: r.id,
-          clinicId: r.clinicId,
-          name: r.name,
-          email: r.email,
-          phone: r.phone,
-          role: "receptionist",
-          status: (r.status as any) || "Invited",
-          shift: r.shift,
-        };
+      const staffObj: StaffMember = {
+        id: r.id,
+        clinicId: r.clinicId,
+        name: r.name,
+        email: r.email,
+        phone: r.phone,
+        role: "receptionist",
+        status: (r.status as StaffMember["status"]) || "Invited",
+        shift: r.shift,
+      };
+      const key = getStaffMemberKey(staffObj);
+      const emailRoleClinicKey = getStaffEmailRoleClinicKey(staffObj);
+      if (!map.has(key) && (!emailRoleClinicKey || !seenEmailRoleClinics.has(emailRoleClinicKey))) {
         const evalResult = evaluateStaffInviteStatus(staffObj);
         if (evalResult.shouldAutoDelete) return;
         if (isClinicalAdmin && (evalResult.isExpired || evalResult.status === "Expired" || staffObj.status === "Expired")) return;
@@ -157,29 +154,26 @@ function UsersPage() {
           ? { ...staffObj, status: "Expired" as const }
           : staffObj;
         map.set(key, effectiveMember);
+        if (emailRoleClinicKey) seenEmailRoleClinics.add(emailRoleClinicKey);
       }
     });
 
     // Ensure doctors are represented in allUsers
     doctors.forEach((d) => {
       if (!d.clinicId || !validClinicsSet.has(d.clinicId)) return;
-      const key = `${d.id}-doctor`;
-      const emailMatch = d.email
-        ? Array.from(map.values()).some(
-            (m) => m.role === "doctor" && m.email?.toLowerCase() === d.email.toLowerCase()
-          )
-        : false;
-      if (!map.has(key) && !emailMatch) {
-        const staffObj: StaffMember = {
-          id: d.id,
-          clinicId: d.clinicId,
-          name: d.name,
-          email: d.email,
-          phone: d.phone,
-          role: "doctor",
-          status: (d.status as any) || "Invited",
-          specialty: d.specialty,
-        };
+      const staffObj: StaffMember = {
+        id: d.id,
+        clinicId: d.clinicId,
+        name: d.name,
+        email: d.email,
+        phone: d.phone,
+        role: "doctor",
+        status: (d.status as StaffMember["status"]) || "Invited",
+        specialty: d.specialty,
+      };
+      const key = getStaffMemberKey(staffObj);
+      const emailRoleClinicKey = getStaffEmailRoleClinicKey(staffObj);
+      if (!map.has(key) && (!emailRoleClinicKey || !seenEmailRoleClinics.has(emailRoleClinicKey))) {
         const evalResult = evaluateStaffInviteStatus(staffObj);
         if (evalResult.shouldAutoDelete) return;
         if (isClinicalAdmin && (evalResult.isExpired || evalResult.status === "Expired" || staffObj.status === "Expired")) return;
@@ -187,9 +181,10 @@ function UsersPage() {
           ? { ...staffObj, status: "Expired" as const }
           : staffObj;
         map.set(key, effectiveMember);
+        if (emailRoleClinicKey) seenEmailRoleClinics.add(emailRoleClinicKey);
       }
     });
-    
+
     // Receptionists and doctors are already mapped above into map
     // Soft-deleted or inactive staff should not appear in active users list for any portal
     return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name));

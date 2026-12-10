@@ -247,11 +247,12 @@ Deno.serve(async (request) => {
     const hospitalPhone = typeof hospitalConfig.phone === "string" ? hospitalConfig.phone : null;
     const hospitalAddress = typeof hospitalConfig.address === "string" ? hospitalConfig.address : null;
 
-    // Invalidate existing unused invite tokens for this email and clinic so re-inviting does not duplicate rows
+    // Invalidate existing unused invite tokens for this email, role, and clinic so re-inviting does not duplicate rows
     await adminClient
       .from("invite_tokens")
       .update({ expires_at: new Date(Date.now() - 1000).toISOString() })
       .eq("email", email.trim().toLowerCase())
+      .eq("role_code", roleCode)
       .is("used_at", null)
       .eq("hospital_id", effectiveHospitalId);
 

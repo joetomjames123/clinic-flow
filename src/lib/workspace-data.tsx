@@ -25,6 +25,24 @@ import { localRecordPage } from "./record-page";
 import { sendInvitationEmail, registerLocalInviteToken, getAppBaseUrl } from "./email-service";
 import { formatAuditAction } from "./prescription-fields";
 import {
+  dedupeStaffMembers,
+  doesSoftDeleteEntryMatchInvite,
+  getStaffEmailRoleClinicKey,
+  getStaffInvitedAtStorageKey,
+  getStaffMemberKey,
+  getStaffScopeClinicKey,
+  resolveInviteTimeFromSources,
+  shouldApplyEmailSoftDeleteFallback,
+  type SentInvitationCacheRecord,
+} from "./staff-visibility";
+
+export {
+  dedupeStaffMembers,
+  getStaffEmailRoleClinicKey,
+  getStaffMemberKey,
+  getStaffScopeClinicKey,
+};
+import {
   deactivateClinicAccounts,
   reactivateClinicAccounts,
   deleteClinicAccounts,
@@ -602,12 +620,57 @@ export function loadInvitedAtMap(): Record<string, string> {
   }
 }
 
-export function saveInvitedAt(userId: string, email: string, isoTimestamp = new Date().toISOString()) {
+export function clearStaleStaffDeletionForInvite(
+  email: string,
+  clinicId?: string | null,
+  role?: string,
+  userId?: string
+): void {
+  if (typeof window === "undefined") return;
+  const normalizedEmail = email.trim().toLowerCase();
+
+  const storedSoft = loadSoftDeletedStaffFromStorage();
+  let softChanged = false;
+  for (const [key, entry] of Object.entries(storedSoft)) {
+    if (
+      (userId && key === userId) ||
+      doesSoftDeleteEntryMatchInvite(key, entry, normalizedEmail, role, clinicId)
+    ) {
+      delete storedSoft[key];
+      softChanged = true;
+    }
+  }
+  if (softChanged) {
+    saveSoftDeletedStaffToStorage(storedSoft);
+  }
+
+  const storedPerm = new Set(loadPermDeletedStaffFromStorage());
+  let permChanged = false;
+  if (userId && storedPerm.delete(userId)) permChanged = true;
+  if (normalizedEmail && storedPerm.delete(normalizedEmail)) permChanged = true;
+  if (permChanged) {
+    savePermDeletedStaffToStorage(Array.from(storedPerm));
+  }
+}
+
+export function saveInvitedAt(
+  userId: string,
+  email: string,
+  isoTimestamp = new Date().toISOString(),
+  clinicId?: string | null,
+  role?: string
+) {
   if (typeof window === "undefined") return;
   try {
     const map = loadInvitedAtMap();
-    map[userId] = isoTimestamp;
-    if (email) map[email.toLowerCase()] = isoTimestamp;
+    if (userId) map[userId] = isoTimestamp;
+    if (email) {
+      const normalizedEmail = email.trim().toLowerCase();
+      map[normalizedEmail] = isoTimestamp;
+      if (role) {
+        map[getStaffInvitedAtStorageKey(normalizedEmail, clinicId, role)] = isoTimestamp;
+      }
+    }
     localStorage.setItem(STORAGE_KEY_INVITED_AT, JSON.stringify(map));
   } catch {
     // ignore
@@ -627,37 +690,19 @@ export function removeInvitedAt(userId: string, email?: string) {
 }
 
 export function getStaffInvitationTime(member: StaffMember): number | null {
-  if (member.invitedAt) {
-    const t = new Date(member.invitedAt).getTime();
-    if (!Number.isNaN(t)) return t;
-  }
-  const map = loadInvitedAtMap();
-  if (map[member.id]) {
-    const t = new Date(map[member.id]).getTime();
-    if (!Number.isNaN(t)) return t;
-  }
-  if (member.email && map[member.email.toLowerCase()]) {
-    const t = new Date(map[member.email.toLowerCase()]).getTime();
-    if (!Number.isNaN(t)) return t;
-  }
-  if (typeof window !== "undefined" && member.email) {
+  let sentInvitations: SentInvitationCacheRecord[] = [];
+  if (typeof window !== "undefined" && member.email && member.status !== "Invited") {
     try {
       const raw = localStorage.getItem("cf_sent_invitations");
-      if (raw) {
-        const sentList = JSON.parse(raw);
-        if (Array.isArray(sentList)) {
-          const match = sentList.find((s: any) => s.recipientEmail?.toLowerCase() === member.email.toLowerCase());
-          if (match?.sentAt) {
-            const t = new Date(match.sentAt).getTime();
-            if (!Number.isNaN(t)) return t;
-          }
-        }
+      const parsed = raw ? JSON.parse(raw) : [];
+      if (Array.isArray(parsed)) {
+        sentInvitations = parsed as SentInvitationCacheRecord[];
       }
     } catch {
-      // ignore
+      sentInvitations = [];
     }
   }
-  return null;
+  return resolveInviteTimeFromSources(member, loadInvitedAtMap(), sentInvitations);
 }
 
 export function evaluateStaffInviteStatus(
@@ -972,11 +1017,15 @@ function reducer(state: WorkspaceSnapshot, command: Command): WorkspaceSnapshot 
       );
       const clinicNameMap = new Map(updatedClinics.map((c) => [c.id, c.name]));
 
-      const invitedMap = loadInvitedAtMap();
+      const resolveMemberWithInviteTime = (m: StaffMember): StaffMember => {
+        if (m.invitedAt) return m;
+        const inviteTimeMs = getStaffInvitationTime(m);
+        return inviteTimeMs ? { ...m, invitedAt: new Date(inviteTimeMs).toISOString() } : m;
+      };
+
       const updatedStaffMembers = command.value.staffMembers
         .filter((m) => {
-          const inv = m.invitedAt || invitedMap[m.id] || (m.email ? invitedMap[m.email.toLowerCase()] : undefined);
-          const memberWithInv = inv ? { ...m, invitedAt: inv } : m;
+          const memberWithInv = resolveMemberWithInviteTime(m);
           const evalResult = evaluateStaffInviteStatus(memberWithInv);
           if (evalResult.shouldAutoDelete) {
             storedPermStaff.add(m.id);
@@ -995,8 +1044,7 @@ function reducer(state: WorkspaceSnapshot, command: Command): WorkspaceSnapshot 
           return true;
         })
         .map((m) => {
-          const inv = m.invitedAt || invitedMap[m.id] || (m.email ? invitedMap[m.email.toLowerCase()] : undefined);
-          const memberWithInv = inv ? { ...m, invitedAt: inv } : m;
+          const memberWithInv = resolveMemberWithInviteTime(m);
           const evalResult = evaluateStaffInviteStatus(memberWithInv);
           const currentMember = evalResult.status === "Expired" && memberWithInv.status !== "Expired"
             ? { ...memberWithInv, status: "Expired" as const }
@@ -1007,8 +1055,10 @@ function reducer(state: WorkspaceSnapshot, command: Command): WorkspaceSnapshot 
           const clinicDeletedAt = currentMember.clinicId ? softDeletedMap.get(currentMember.clinicId) || updatedClinics.find((c) => c.id === currentMember.clinicId)?.deletedAt : undefined;
 
           // Check if user was directly soft-deleted
-          const softStaffInfo = storedSoftStaff[currentMember.id]
-            || (currentMember.email ? storedSoftStaff[currentMember.email.toLowerCase()] : undefined);
+          const emailSoftInfo = currentMember.email ? storedSoftStaff[currentMember.email.toLowerCase()] : undefined;
+          const softStaffInfo =
+            storedSoftStaff[currentMember.id] ||
+            (shouldApplyEmailSoftDeleteFallback(currentMember, emailSoftInfo) ? emailSoftInfo : undefined);
 
           if (isClinicDeleted) {
             return {
@@ -1036,30 +1086,29 @@ function reducer(state: WorkspaceSnapshot, command: Command): WorkspaceSnapshot 
         });
 
       // Ensure all receptionists are represented in updatedStaffMembers
-      const staffMemberKeys = new Set(updatedStaffMembers.map(m => `${m.id}-${m.role}`));
-      const staffMemberEmailRoles = new Set(updatedStaffMembers.map(m => m.email ? `${m.email.toLowerCase()}-${m.role}` : ""));
+      const staffMemberKeys = new Set(updatedStaffMembers.map((m) => getStaffMemberKey(m)));
+      const staffMemberEmailRoles = new Set(updatedStaffMembers.map((m) => getStaffEmailRoleClinicKey(m)));
 
       (command.value.receptionists || []).forEach((r) => {
         const isSoft = storedSoftStaff[r.id] || (r.email ? storedSoftStaff[r.email.toLowerCase()] : undefined);
         const isPerm = storedPermStaff.has(r.id) || (r.email ? storedPermStaff.has(r.email.toLowerCase()) : false);
         if (r.status === "Inactive" || isSoft || isPerm) return;
-        const matchingStaff = updatedStaffMembers.find((m) => m.id === r.id || (r.email && m.email && m.email.toLowerCase() === r.email.toLowerCase()));
+        const matchingStaff = updatedStaffMembers.find((m) => m.id === r.id || (r.email && m.email && m.email.toLowerCase() === r.email.toLowerCase() && m.clinicId === r.clinicId));
         if (matchingStaff && (matchingStaff.deletedAt || matchingStaff.status === "Inactive")) return;
-        const key = `${r.id}-receptionist`;
-        const emailRole = r.email ? `${r.email.toLowerCase()}-receptionist` : "";
+        const recStaff: StaffMember = {
+          id: r.id,
+          clinicId: r.clinicId,
+          name: r.name,
+          email: r.email,
+          phone: r.phone,
+          role: "receptionist",
+          status: (r.status as StaffMember["status"]) || "Invited",
+          shift: r.shift,
+        };
+        const key = getStaffMemberKey(recStaff);
+        const emailRole = getStaffEmailRoleClinicKey(recStaff);
         if (!staffMemberKeys.has(key) && (!emailRole || !staffMemberEmailRoles.has(emailRole))) {
-          const recStaff: StaffMember = {
-            id: r.id,
-            clinicId: r.clinicId,
-            name: r.name,
-            email: r.email,
-            phone: r.phone,
-            role: "receptionist",
-            status: (r.status as any) || "Invited",
-            shift: r.shift,
-          };
-          const inv = recStaff.invitedAt || invitedMap[recStaff.id] || (recStaff.email ? invitedMap[recStaff.email.toLowerCase()] : undefined);
-          const memberWithInv = inv ? { ...recStaff, invitedAt: inv } : recStaff;
+          const memberWithInv = resolveMemberWithInviteTime(recStaff);
           const evalResult = evaluateStaffInviteStatus(memberWithInv);
           if (!evalResult.shouldAutoDelete) {
             updatedStaffMembers.push(recStaff);
@@ -1074,23 +1123,22 @@ function reducer(state: WorkspaceSnapshot, command: Command): WorkspaceSnapshot 
         const isSoft = storedSoftStaff[d.id] || (d.email ? storedSoftStaff[d.email.toLowerCase()] : undefined);
         const isPerm = storedPermStaff.has(d.id) || (d.email ? storedPermStaff.has(d.email.toLowerCase()) : false);
         if (d.status === "Inactive" || isSoft || isPerm) return;
-        const matchingStaff = updatedStaffMembers.find((m) => m.id === d.id || (d.email && m.email && m.email.toLowerCase() === d.email.toLowerCase()));
+        const matchingStaff = updatedStaffMembers.find((m) => m.id === d.id || (d.email && m.email && m.email.toLowerCase() === d.email.toLowerCase() && m.clinicId === d.clinicId));
         if (matchingStaff && (matchingStaff.deletedAt || matchingStaff.status === "Inactive")) return;
-        const key = `${d.id}-doctor`;
-        const emailRole = d.email ? `${d.email.toLowerCase()}-doctor` : "";
+        const docStaff: StaffMember = {
+          id: d.id,
+          clinicId: d.clinicId,
+          name: d.name,
+          email: d.email,
+          phone: d.phone,
+          role: "doctor",
+          status: (d.status as StaffMember["status"]) || "Invited",
+          specialty: d.specialty,
+        };
+        const key = getStaffMemberKey(docStaff);
+        const emailRole = getStaffEmailRoleClinicKey(docStaff);
         if (!staffMemberKeys.has(key) && (!emailRole || !staffMemberEmailRoles.has(emailRole))) {
-          const docStaff: StaffMember = {
-            id: d.id,
-            clinicId: d.clinicId,
-            name: d.name,
-            email: d.email,
-            phone: d.phone,
-            role: "doctor",
-            status: (d.status as any) || "Invited",
-            specialty: d.specialty,
-          };
-          const inv = docStaff.invitedAt || invitedMap[docStaff.id] || (docStaff.email ? invitedMap[docStaff.email.toLowerCase()] : undefined);
-          const memberWithInv = inv ? { ...docStaff, invitedAt: inv } : docStaff;
+          const memberWithInv = resolveMemberWithInviteTime(docStaff);
           const evalResult = evaluateStaffInviteStatus(memberWithInv);
           if (!evalResult.shouldAutoDelete) {
             updatedStaffMembers.push(docStaff);
@@ -1543,7 +1591,19 @@ function reducer(state: WorkspaceSnapshot, command: Command): WorkspaceSnapshot 
       );
     case "staff.invited": {
       const now = command.value.invitedAt || new Date().toISOString();
-      saveInvitedAt(command.value.id, command.value.email, now);
+      clearStaleStaffDeletionForInvite(
+        command.value.email,
+        command.value.clinicId,
+        command.value.role,
+        command.value.id,
+      );
+      saveInvitedAt(
+        command.value.id,
+        command.value.email,
+        now,
+        command.value.clinicId,
+        command.value.role,
+      );
       return appendAudit(
         { ...state, staffMembers: [{ ...command.value, invitedAt: now }, ...state.staffMembers] },
         command.actor,
@@ -2937,18 +2997,7 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
               return m;
             });
 
-            const seenEmailRoles = new Set<string>();
-            const list: StaffMember[] = [];
-            
-            rawFiltered.forEach((m) => {
-              if (m.role === "super_admin") return;
-              const emailKey = m.email ? `${m.email.toLowerCase()}-${m.role}` : "";
-              if (emailKey) {
-                if (seenEmailRoles.has(emailKey)) return;
-                seenEmailRoles.add(emailKey);
-              }
-              list.push(m);
-            });
+            const candidateStaff: StaffMember[] = rawFiltered.filter((m) => m.role !== "super_admin");
 
             if (isSuperAdmin) {
               state.staffMembers
@@ -2959,42 +3008,38 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
                 })
                 .forEach((m) => {
                   const evalResult = evaluateStaffInviteStatus(m, undefined, false);
-                  const normalized: StaffMember = {
+                  candidateStaff.push({
                     ...m,
                     clinicId: null,
                     ...(evalResult.status === "Expired" && m.status !== "Expired"
                       ? { status: "Expired" as const }
                       : {}),
-                  };
-                  const emailKey = normalized.email ? `${normalized.email.toLowerCase()}-${normalized.role}` : "";
-                  if (emailKey) {
-                    if (seenEmailRoles.has(emailKey)) return;
-                    seenEmailRoles.add(emailKey);
-                  }
-                  list.push(normalized);
+                  });
                 });
             }
 
-            const currentKeys = new Set(list.map((m) => `${m.id}-${m.role}`));
-            const currentEmailRoles = new Set(list.map((m) => m.email ? `${m.email.toLowerCase()}-${m.role}` : ""));
+            const list = dedupeStaffMembers(candidateStaff);
+
+            const currentKeys = new Set(list.map((m) => getStaffMemberKey(m)));
+            const currentEmailRoles = new Set(list.map((m) => getStaffEmailRoleClinicKey(m)));
 
             clinicScope(clinicAssigned(state.receptionists)).forEach((r) => {
               if (r.status === "Inactive") return;
-              const matchingStaff = state.staffMembers.find((m) => m.id === r.id || (r.email && m.email && m.email.toLowerCase() === r.email.toLowerCase()));
+              const matchingStaff = state.staffMembers.find((m) => m.id === r.id || (r.email && m.email && m.email.toLowerCase() === r.email.toLowerCase() && m.clinicId === r.clinicId));
               if (matchingStaff && (matchingStaff.deletedAt || matchingStaff.status === "Inactive")) return;
-              const key = `${r.id}-receptionist`;
-              const emailRole = r.email ? `${r.email.toLowerCase()}-receptionist` : "";
+              const staffObj: StaffMember = {
+                id: r.id,
+                clinicId: r.clinicId,
+                name: r.name,
+                email: r.email,
+                phone: r.phone,
+                role: "receptionist",
+                status: (r.status as StaffMember["status"]) || "Invited",
+                shift: r.shift,
+              };
+              const key = getStaffMemberKey(staffObj);
+              const emailRole = getStaffEmailRoleClinicKey(staffObj);
               if (!currentKeys.has(key) && (!emailRole || !currentEmailRoles.has(emailRole))) {
-                const staffObj: StaffMember = {
-                  id: r.id,
-                  clinicId: r.clinicId,
-                  name: r.name,
-                  email: r.email,
-                  phone: r.phone,
-                  role: "receptionist",
-                  status: (r.status as any) || "Invited",
-                  shift: r.shift,
-                };
                 const evalResult = evaluateStaffInviteStatus(staffObj, undefined, isClinicalAdmin);
                 if (evalResult.shouldAutoDelete) return;
                 if (isClinicalAdmin && (evalResult.isExpired || evalResult.status === "Expired" || staffObj.status === "Expired")) return;
@@ -3006,21 +3051,21 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
 
             clinicScope(clinicAssigned(state.doctors)).forEach((d) => {
               if (d.status === "Inactive") return;
-              const matchingStaff = state.staffMembers.find((m) => m.id === d.id || (d.email && m.email && m.email.toLowerCase() === d.email.toLowerCase()));
+              const matchingStaff = state.staffMembers.find((m) => m.id === d.id || (d.email && m.email && m.email.toLowerCase() === d.email.toLowerCase() && m.clinicId === d.clinicId));
               if (matchingStaff && (matchingStaff.deletedAt || matchingStaff.status === "Inactive")) return;
-              const key = `${d.id}-doctor`;
-              const emailRole = d.email ? `${d.email.toLowerCase()}-doctor` : "";
+              const staffObj: StaffMember = {
+                id: d.id,
+                clinicId: d.clinicId,
+                name: d.name,
+                email: d.email,
+                phone: d.phone,
+                role: "doctor",
+                status: (d.status as StaffMember["status"]) || "Invited",
+                specialty: d.specialty,
+              };
+              const key = getStaffMemberKey(staffObj);
+              const emailRole = getStaffEmailRoleClinicKey(staffObj);
               if (!currentKeys.has(key) && (!emailRole || !currentEmailRoles.has(emailRole))) {
-                const staffObj: StaffMember = {
-                  id: d.id,
-                  clinicId: d.clinicId,
-                  name: d.name,
-                  email: d.email,
-                  phone: d.phone,
-                  role: "doctor",
-                  status: (d.status as any) || "Invited",
-                  specialty: d.specialty,
-                };
                 const evalResult = evaluateStaffInviteStatus(staffObj, undefined, isClinicalAdmin);
                 if (evalResult.shouldAutoDelete) return;
                 if (isClinicalAdmin && (evalResult.isExpired || evalResult.status === "Expired" || staffObj.status === "Expired")) return;
@@ -3725,6 +3770,14 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
           if (!targetHospitalId) throw new Error("A hospital must be selected");
           if (repository) {
             const res = await repository.inviteClinicAdmin({ ...input, hospitalId: targetHospitalId });
+            clearStaleStaffDeletionForInvite(input.email, targetHospitalId, "clinic_admin", res.data.id);
+            saveInvitedAt(
+              res.data.id,
+              input.email,
+              new Date().toISOString(),
+              targetHospitalId,
+              "clinic_admin",
+            );
             await refresh();
             return res;
           }
