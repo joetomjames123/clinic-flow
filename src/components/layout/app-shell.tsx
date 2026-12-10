@@ -349,7 +349,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         Promise.all([
           supabase
             .from("staff_roles")
-            .select("role_code, hospital_id, hospitals(name)")
+            .select("role_code, hospital_id, hospitals(name, active, configuration)")
             .eq("user_id", user.userId),
           supabase
             .from("platform_admins")
@@ -361,10 +361,25 @@ export function AppShell({ children }: { children: ReactNode }) {
             type StaffRoleRow = {
               role_code: string;
               hospital_id: string;
-              hospitals?: { name?: string | null } | null;
+              hospitals?: {
+                name?: string | null;
+                active?: boolean | null;
+                configuration?: {
+                  deleted_at?: string | null;
+                  purged?: string | boolean | null;
+                } | null;
+              } | null;
             };
             const roles = ((rolesRes.data ?? []) as StaffRoleRow[])
               .filter((d) => d.role_code !== "super_admin")
+              .filter((d) => {
+                if (!d.hospitals) return true;
+                if (d.hospitals.active === false) return false;
+                const cfg = d.hospitals.configuration;
+                if (cfg?.deleted_at) return false;
+                if (cfg?.purged === "true" || cfg?.purged === true) return false;
+                return true;
+              })
               .map((d) => ({
                 role_code: d.role_code,
                 hospital_id: d.hospital_id,
