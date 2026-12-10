@@ -2941,6 +2941,7 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
             const list: StaffMember[] = [];
             
             rawFiltered.forEach((m) => {
+              if (m.role === "super_admin") return;
               const emailKey = m.email ? `${m.email.toLowerCase()}-${m.role}` : "";
               if (emailKey) {
                 if (seenEmailRoles.has(emailKey)) return;
@@ -2948,6 +2949,31 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
               }
               list.push(m);
             });
+
+            if (isSuperAdmin) {
+              state.staffMembers
+                .filter((m) => {
+                  if (m.role !== "super_admin" || m.deletedAt || m.status === "Inactive") return false;
+                  const evalResult = evaluateStaffInviteStatus(m, undefined, false);
+                  return !evalResult.shouldAutoDelete;
+                })
+                .forEach((m) => {
+                  const evalResult = evaluateStaffInviteStatus(m, undefined, false);
+                  const normalized: StaffMember = {
+                    ...m,
+                    clinicId: null,
+                    ...(evalResult.status === "Expired" && m.status !== "Expired"
+                      ? { status: "Expired" as const }
+                      : {}),
+                  };
+                  const emailKey = normalized.email ? `${normalized.email.toLowerCase()}-${normalized.role}` : "";
+                  if (emailKey) {
+                    if (seenEmailRoles.has(emailKey)) return;
+                    seenEmailRoles.add(emailKey);
+                  }
+                  list.push(normalized);
+                });
+            }
 
             const currentKeys = new Set(list.map((m) => `${m.id}-${m.role}`));
             const currentEmailRoles = new Set(list.map((m) => m.email ? `${m.email.toLowerCase()}-${m.role}` : ""));
@@ -3672,15 +3698,14 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
           if (actor.role !== "super_admin") {
             throw new Error("Only a super admin can add a super admin");
           }
-          const targetHospitalId = input.hospitalId || actor.clinicId || state.clinics[0]?.id;
           if (repository) {
-            const res = await repository.inviteSuperAdmin({ ...input, hospitalId: targetHospitalId });
+            const res = await repository.inviteSuperAdmin(input);
             await refresh();
             return res;
           }
           const membership: StaffMember = {
             id: createId("SA"),
-            clinicId: targetHospitalId,
+            clinicId: null,
             name: input.name,
             email: input.email,
             phone: input.phone,

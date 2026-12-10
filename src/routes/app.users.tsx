@@ -100,13 +100,19 @@ function UsersPage() {
     // Add active / invited / expired staff members
     const validClinicsSet = new Set(clinics.map(c => c.id).concat(clinics.map(c => c.shortId).filter((id): id is string => Boolean(id))));
     staffMembers.forEach(m => {
-      if (!m.clinicId || (!validClinicsSet.has(m.clinicId) && !m.previousClinicName)) return;
+      const isSuperAdminMember = m.role === "super_admin";
+      if (isSuperAdminMember && user?.role !== "super_admin") return;
+      if (!isSuperAdminMember && (!m.clinicId || (!validClinicsSet.has(m.clinicId) && !m.previousClinicName))) return;
       const evalResult = evaluateStaffInviteStatus(m);
       if (evalResult.shouldAutoDelete) return;
       if (isClinicalAdmin && (evalResult.isExpired || evalResult.status === "Expired" || m.status === "Expired")) return;
-      const effectiveMember = evalResult.status === "Expired" && m.status !== "Expired"
-        ? { ...m, status: "Expired" as const }
-        : m;
+      const effectiveMember = {
+        ...m,
+        ...(isSuperAdminMember ? { clinicId: null } : {}),
+        ...(evalResult.status === "Expired" && m.status !== "Expired"
+          ? { status: "Expired" as const }
+          : {}),
+      };
 
       // If a member with the same email and role already exists, don't duplicate
       if (effectiveMember.email) {
@@ -187,7 +193,7 @@ function UsersPage() {
     // Receptionists and doctors are already mapped above into map
     // Soft-deleted or inactive staff should not appear in active users list for any portal
     return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name));
-  }, [staffMembers, receptionists, doctors, isClinicalAdmin]);
+  }, [staffMembers, receptionists, doctors, clinics, isClinicalAdmin, user?.role]);
 
   useEffect(() => {
     let mounted = true;
@@ -338,7 +344,6 @@ function UsersPage() {
         name: superAdminForm.name.trim(),
         email: superAdminForm.email.trim(),
         phone: superAdminForm.phone.trim(),
-        hospitalId: superAdminForm.hospitalId || clinics[0]?.id,
         tempPassword,
       });
       toast.success(`Super Admin added · invitation sent to ${superAdminForm.email.trim()}`);
@@ -1172,9 +1177,9 @@ function UsersPage() {
           </TableHeader>
           <TableBody>
             {displayedUsers.map((member) => {
-              const assignedClinic = member.clinicId ? clinicMap.get(member.clinicId) : null;
+              const assignedClinic = member.role === "super_admin" ? null : (member.clinicId ? clinicMap.get(member.clinicId) : null);
               return (
-                <TableRow key={member.id} className="hover:bg-muted/30">
+                <TableRow key={`${member.id}-${member.role}-${member.clinicId || "platform"}`} className="hover:bg-muted/30">
                   {canManageUsers && (
                     <TableCell className="w-12 text-center">
                       <input
@@ -1198,7 +1203,7 @@ function UsersPage() {
                           {formatClinicEntityId(
                             member.role === "doctor" ? "DR" : member.role === "clinic_admin" ? "CA" : member.role === "receptionist" ? "RC" : member.role === "super_admin" ? "SA" : "ST",
                             member.employeeNumber || member.id,
-                            resolveClinicCode(assignedClinic?.shortId || member.clinicId, clinics, user?.clinicId)
+                            member.role === "super_admin" ? null : resolveClinicCode(assignedClinic?.shortId || member.clinicId, clinics, user?.clinicId)
                           )}
                         </div>
                       </div>
@@ -1213,7 +1218,12 @@ function UsersPage() {
                     {member.email || "Invitation pending"}
                   </TableCell>
                   <TableCell>
-                    {assignedClinic ? (
+                    {member.role === "super_admin" ? (
+                      <div className="flex items-center gap-1.5 font-medium text-foreground">
+                        <ShieldCheck className="h-3.5 w-3.5 text-primary shrink-0" />
+                        <span>All Clinics</span>
+                      </div>
+                    ) : assignedClinic ? (
                       <div className="flex items-center gap-1.5 font-medium text-foreground">
                         <Building2 className="h-3.5 w-3.5 text-primary shrink-0" />
                         <span>{assignedClinic.name}</span>
@@ -1412,7 +1422,7 @@ function UsersPage() {
                         ID: {formatClinicEntityId(
                           selectedProfile.role === "doctor" ? "DR" : selectedProfile.role === "clinic_admin" ? "CA" : selectedProfile.role === "receptionist" ? "RC" : selectedProfile.role === "super_admin" ? "SA" : "ST",
                           selectedProfile.employeeNumber || selectedProfile.id,
-                          resolveClinicCode(selectedProfile.clinicId, clinics, user?.clinicId)
+                          selectedProfile.role === "super_admin" ? null : resolveClinicCode(selectedProfile.clinicId, clinics, user?.clinicId)
                         )}
                       </Badge>
                     </div>
@@ -1426,7 +1436,7 @@ function UsersPage() {
                       {formatClinicEntityId(
                         selectedProfile.role === "doctor" ? "DR" : selectedProfile.role === "clinic_admin" ? "CA" : selectedProfile.role === "receptionist" ? "RC" : selectedProfile.role === "super_admin" ? "SA" : "ST",
                         selectedProfile.employeeNumber || selectedProfile.id,
-                        resolveClinicCode(selectedProfile.clinicId, clinics, user?.clinicId)
+                        selectedProfile.role === "super_admin" ? null : resolveClinicCode(selectedProfile.clinicId, clinics, user?.clinicId)
                       )}
                     </span>
                   </div>

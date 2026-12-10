@@ -187,31 +187,39 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       membership = memberships[0];
     }
 
-    if (membership) {
+    if (membership && !(isPlatformAdmin && membership.role_code === "super_admin")) {
       if (membership.active === false || membership.deleted_at || membership.status === "Inactive") {
         await supabase.auth.signOut();
         setUser(null);
         throw new Error("This user account has been deactivated or deleted");
       }
-    } else if (!isSuperAdmin) {
+    } else if (!membership && !isSuperAdmin) {
       await supabase.auth.signOut();
       setUser(null);
       throw new Error("Your account is not assigned to this hospital");
     }
 
-    let effectiveRole: Role = isSuperAdmin ? "super_admin" : (membership?.role_code as Role);
+    const activeMembershipRole = membership?.role_code as Role | undefined;
+    let effectiveRole: Role =
+      activeMembershipRole && ROLES.has(activeMembershipRole) && (activeMembershipRole !== "super_admin" || isSuperAdmin)
+        ? activeMembershipRole
+        : isSuperAdmin
+          ? "super_admin"
+          : "clinic_admin";
     if (!ROLES.has(effectiveRole)) {
       effectiveRole = isSuperAdmin ? "super_admin" : "clinic_admin";
     }
 
+    // Super Admin manages all clinics at the platform level, never under a single clinic
+    const effectiveClinicId = effectiveRole === "super_admin" ? null : (membership?.hospital_id ?? null);
     let clinic = "ClinicFlow Platform";
     let clinicLogo = "CF";
 
-    if (membership?.hospital_id) {
+    if (effectiveClinicId) {
       const { data: hospital } = await supabase
         .from("hospitals")
         .select("name, active")
-        .eq("id", membership.hospital_id)
+        .eq("id", effectiveClinicId)
         .maybeSingle();
 
       if (hospital?.name) {
@@ -264,9 +272,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       name,
       email: profile?.email || authUser.email || "",
       role: effectiveRole,
-      clinicId: membership?.hospital_id ?? null,
-      facilityId: membership?.facility_id ?? null,
-      departmentId: membership?.department_id ?? null,
+      clinicId: effectiveClinicId,
+      facilityId: effectiveRole === "super_admin" ? null : (membership?.facility_id ?? null),
+      departmentId: effectiveRole === "super_admin" ? null : (membership?.department_id ?? null),
       clinic,
       clinicLogo,
     };

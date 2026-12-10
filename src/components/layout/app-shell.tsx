@@ -346,28 +346,56 @@ export function AppShell({ children }: { children: ReactNode }) {
     if (user && typeof window !== "undefined") {
       try {
         const supabase = getSupabaseBrowserClient();
-        supabase.from('staff_roles')
-          .select('role_code, hospital_id, hospitals(name)')
-          .eq('user_id', user.userId)
-          .then(({ data }: { data: any }) => {
-            if (data) {
-              const roles = data.map((d: any) => ({
+        Promise.all([
+          supabase
+            .from("staff_roles")
+            .select("role_code, hospital_id, hospitals(name)")
+            .eq("user_id", user.userId),
+          supabase
+            .from("platform_admins")
+            .select("active")
+            .eq("user_id", user.userId)
+            .maybeSingle(),
+        ])
+          .then(([rolesRes, platformAdminRes]) => {
+            type StaffRoleRow = {
+              role_code: string;
+              hospital_id: string;
+              hospitals?: { name?: string | null } | null;
+            };
+            const roles = ((rolesRes.data ?? []) as StaffRoleRow[])
+              .filter((d) => d.role_code !== "super_admin")
+              .map((d) => ({
                 role_code: d.role_code,
                 hospital_id: d.hospital_id,
-                hospital_name: d.hospitals?.name
+                hospital_name: d.hospitals?.name ?? undefined,
               }));
-              
-              // Ensure current role is in list even if not in DB yet (edge cases)
-              if (!roles.some((r: any) => r.role_code === user.role && r.hospital_id === user.clinicId)) {
-                roles.push({
-                  role_code: user.role,
-                  hospital_id: user.clinicId || '',
-                  hospital_name: user.clinic
-                });
-              }
-              setAvailableRoles(roles);
+
+            const isPlatformSuperAdmin =
+              Boolean(platformAdminRes.data?.active) || user.role === "super_admin";
+
+            if (isPlatformSuperAdmin) {
+              roles.push({
+                role_code: "super_admin",
+                hospital_id: "",
+                hospital_name: "All Clinics",
+              });
             }
-        }).catch(() => undefined);
+
+            // Ensure current clinic role is in list even if not in DB yet (edge cases)
+            if (
+              user.role !== "super_admin" &&
+              !roles.some((r) => r.role_code === user.role && r.hospital_id === (user.clinicId || ""))
+            ) {
+              roles.push({
+                role_code: user.role,
+                hospital_id: user.clinicId || "",
+                hospital_name: user.clinic,
+              });
+            }
+            setAvailableRoles(roles);
+          })
+          .catch(() => undefined);
       } catch {
         // ignore in environments where supabase is not configured
       }
@@ -375,11 +403,19 @@ export function AppShell({ children }: { children: ReactNode }) {
   }, [user]);
 
   const switchRole = async (newRole: string, newHospitalId: string) => {
-    if (newRole === user?.role && newHospitalId === user?.clinicId) return;
+    if (
+      newRole === user?.role &&
+      (newRole === "super_admin" || newHospitalId === (user?.clinicId || ""))
+    ) {
+      return;
+    }
     setSwitching(true);
     try {
       const supabase = getSupabaseBrowserClient();
-      const { data, error } = await supabase.rpc('switch_active_role', { p_role_code: newRole, p_hospital_id: newHospitalId });
+      const { data, error } = await supabase.rpc('switch_active_role', {
+        p_role_code: newRole,
+        p_hospital_id: newRole === "super_admin" ? null : (newHospitalId || null),
+      });
       if (!error && data?.success) {
         window.location.reload();
       } else {
@@ -510,14 +546,14 @@ export function AppShell({ children }: { children: ReactNode }) {
                     <DropdownMenuLabel className="text-xs text-muted-foreground font-normal">Switch Role</DropdownMenuLabel>
                     {availableRoles.map(role => (
                       <DropdownMenuItem 
-                        key={`${role.role_code}-${role.hospital_id}`} 
+                        key={`${role.role_code}-${role.hospital_id || "platform"}`} 
                         disabled={switching}
                         onClick={() => switchRole(role.role_code, role.hospital_id)}
                         className="flex flex-col items-start gap-1 cursor-pointer"
                       >
                         <div className="flex w-full items-center justify-between">
                           <span className="font-medium">{ROLE_LABELS[role.role_code as Role] || role.role_code}</span>
-                          {role.role_code === user.role && role.hospital_id === user.clinicId && <div className="h-2 w-2 rounded-full bg-green-500" />}
+                          {role.role_code === user.role && (role.role_code === "super_admin" || role.hospital_id === (user.clinicId || "")) && <div className="h-2 w-2 rounded-full bg-green-500" />}
                         </div>
                         {role.hospital_name && <span className="text-[10px] text-muted-foreground">{role.hospital_name}</span>}
                       </DropdownMenuItem>
