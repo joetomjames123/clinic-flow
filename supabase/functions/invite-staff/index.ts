@@ -134,7 +134,12 @@ Deno.serve(async (request) => {
     const isCrossHospital = Boolean(targetHospitalId && targetHospitalId !== actor.hospital_id);
     if (isCrossHospital) {
       const { data: isPlatformAdmin, error: platformAdminError } = await userClient.rpc("is_platform_admin");
-      if (platformAdminError || !isPlatformAdmin || actor.role_code !== "super_admin" || roleCode !== "clinic_admin") {
+      if (
+        platformAdminError ||
+        !isPlatformAdmin ||
+        actor.role_code !== "super_admin" ||
+        !["clinic_admin", "doctor", "receptionist"].includes(roleCode)
+      ) {
         return response(403, { error: "Platform administrator permission is required" });
       }
     }
