@@ -24,7 +24,7 @@ jobs:
 
       - name: Check production health and security
         env:
-          BASE_URL: https://clinicflow-platform.vercel.app
+          BASE_URL: https://clinicflow-organization.vercel.app
           SUPABASE_FUNCTION_URL: https://lwdzykeyiuohkfhdlyua.supabase.co/functions/v1/invite-staff
           SUPABASE_AUTH_HEALTH_URL: https://lwdzykeyiuohkfhdlyua.supabase.co/auth/v1/health
           SMOKE_MAX_LATENCY_MS: "3000"

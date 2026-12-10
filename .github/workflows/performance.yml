@@ -28,7 +28,7 @@ jobs:
 
       - name: Run bounded production load check
         env:
-          BASE_URL: https://clinicflow-platform.vercel.app
+          BASE_URL: https://clinicflow-organization.vercel.app
           LOAD_REQUESTS: "80"
           LOAD_CONCURRENCY: "4"
           LOAD_P95_MS: "3000"

@@ -8,9 +8,9 @@ their mailbox and chooses a password that satisfies the application policy.
 
 Verified on 2026-07-29:
 
-- The production site URL is `https://clinicflow-platform.vercel.app`.
+- The production site URL is `https://clinicflow-organization.vercel.app`.
 - The allowed Auth redirect is
-  `https://clinicflow-platform.vercel.app/login`.
+  `https://clinicflow-organization.vercel.app/login`.
 - Password, email, phone, sign-in method, and MFA security notifications are
   enabled.
 - Custom SMTP is enabled through the personal Gmail account

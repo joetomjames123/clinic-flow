@@ -91,7 +91,7 @@ not back up production data.
 ## Production Supabase Deployment
 
 The Supabase GitHub integration connects project `ClinicFlow` to
-`Rajat77a/clinicflow-platform`. Production deployment is enabled for `main`
+`joetomjames123/clinic-flow`. Production deployment is enabled for `main`
 with the repository root as its working directory.
 
 The existing production schema was originally applied through the SQL editor.
