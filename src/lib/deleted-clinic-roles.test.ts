@@ -40,6 +40,14 @@ test("deleted-clinic migration deletes roles and permissions for deleted clinics
   );
   assert.match(
     migrationSource,
+    /create or replace function private\.protect_signed_prescription\(\)[\s\S]*?app\.purging_hospital_id/,
+  );
+  assert.match(
+    migrationSource,
+    /create or replace function private\.protect_signed_prescription_item\(\)[\s\S]*?app\.purging_hospital_id/,
+  );
+  assert.match(
+    migrationSource,
     /create or replace function public\.list_current_staff\(\)[\s\S]*?join public\.hospitals h on h\.id = sr\.hospital_id[\s\S]*?deleted_at/,
   );
   assert.match(

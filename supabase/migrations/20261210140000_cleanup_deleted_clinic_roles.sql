@@ -60,6 +60,59 @@ begin
 end;
 $$;
 
+create or replace function private.protect_signed_prescription()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+begin
+  if TG_OP = 'DELETE'
+     and old.hospital_id::text = nullif(current_setting('app.purging_hospital_id', true), '') then
+    return old;
+  end if;
+  if old.status = 'signed' then
+    raise exception 'signed prescriptions are immutable';
+  end if;
+  if TG_OP = 'DELETE' then
+    return old;
+  end if;
+  return new;
+end;
+$$;
+
+create or replace function private.protect_signed_prescription_item()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+declare
+  parent_status text;
+  parent_hospital_id uuid;
+  target_prescription_id uuid;
+begin
+  if tg_op = 'DELETE' then
+    target_prescription_id = old.prescription_id;
+  else
+    target_prescription_id = new.prescription_id;
+  end if;
+  select status, hospital_id
+  into parent_status, parent_hospital_id
+  from public.prescriptions
+  where id = target_prescription_id;
+  if tg_op = 'DELETE'
+     and parent_hospital_id::text = nullif(current_setting('app.purging_hospital_id', true), '') then
+    return old;
+  end if;
+  if parent_status = 'signed' then
+    raise exception 'items on signed prescriptions are immutable';
+  end if;
+  if tg_op = 'DELETE' then
+    return old;
+  end if;
+  return new;
+end;
+$$;
+
 -- 2. Shared helper to clear roles, invites, care teams, and active clinic permissions
 -- when a clinic is soft-deleted (preserve snapshot for restore) or permanently deleted.
 create or replace function private.cleanup_deleted_clinic_access(
