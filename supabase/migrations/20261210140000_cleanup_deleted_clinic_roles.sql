@@ -1,7 +1,66 @@
 -- Clean up roles and permissions when clinics are soft-deleted or permanently deleted,
--- and purge any lingering roles/invites left behind by previously deleted clinics.
+-- and purge any lingering roles/invites/orphaned records left behind by previously deleted clinics.
 
--- 1. Shared helper to clear roles, invites, care teams, and active clinic permissions
+-- 1. Allow transaction-scoped hospital purge bypass inside capture_row_audit and prevent_audit_mutation
+-- while preserving strict append-only audit protection for all other operations.
+create or replace function private.capture_row_audit()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  row_data jsonb;
+  target_hospital uuid;
+  target_id text;
+  purging_id text;
+begin
+  row_data = case when tg_op = 'DELETE' then to_jsonb(old) else to_jsonb(new) end;
+  target_hospital = coalesce(
+    nullif(row_data ->> 'hospital_id', '')::uuid,
+    private.current_hospital_id()
+  );
+  target_id = row_data ->> 'id';
+  purging_id = nullif(current_setting('app.purging_hospital_id', true), '');
+
+  if target_hospital is not null
+     and (purging_id is null or target_hospital::text <> purging_id) then
+    insert into public.audit_events (
+      hospital_id, actor_user_id, actor_role, action, entity_type, entity_id, metadata
+    )
+    values (
+      target_hospital,
+      auth.uid(),
+      private.current_role_code(),
+      lower(tg_op),
+      tg_table_name,
+      target_id,
+      jsonb_build_object('source', 'database_trigger')
+    );
+  end if;
+  if tg_op = 'DELETE' then
+    return old;
+  end if;
+  return new;
+end;
+$$;
+
+create or replace function private.prevent_audit_mutation()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+begin
+  if TG_OP = 'DELETE'
+     and old.hospital_id::text = nullif(current_setting('app.purging_hospital_id', true), '') then
+    return old;
+  end if;
+  raise exception 'audit events are append-only';
+  return null;
+end;
+$$;
+
+-- 2. Shared helper to clear roles, invites, care teams, and active clinic permissions
 -- when a clinic is soft-deleted (preserve snapshot for restore) or permanently deleted.
 create or replace function private.cleanup_deleted_clinic_access(
   p_hospital_id uuid,
@@ -19,7 +78,8 @@ declare
   v_next_hospital_id uuid;
   v_next_role_code text;
   v_is_platform_admin boolean;
-  v_any_active_hospital_id uuid;
+  v_fallback_hospital_id uuid;
+  v_has_other_clinical_refs boolean;
 begin
   if p_hospital_id is null then
     return;
@@ -74,7 +134,7 @@ begin
     and team.active;
 
   -- Reassign multi-clinic / platform-admin active sessions away from the deleted clinic,
-  -- and revoke active membership permissions for users who only belonged to the deleted clinic.
+  -- and revoke/cleanup memberships for users who only belonged to the deleted clinic.
   for v_member in
     select m.user_id, m.role_code
     from public.staff_memberships m
@@ -117,18 +177,16 @@ begin
     elsif v_is_platform_admin then
       if not p_preserve_for_restore then
         select h.id
-        into v_any_active_hospital_id
+        into v_fallback_hospital_id
         from public.hospitals h
         where h.id <> p_hospital_id
-          and h.active = true
-          and not (coalesce(h.configuration, '{}'::jsonb) ? 'deleted_at')
           and coalesce(h.configuration->>'purged', 'false') <> 'true'
-        order by h.created_at
+        order by h.active desc, h.created_at
         limit 1;
 
-        if v_any_active_hospital_id is not null then
+        if v_fallback_hospital_id is not null then
           update public.staff_memberships
-          set hospital_id = v_any_active_hospital_id,
+          set hospital_id = v_fallback_hospital_id,
               role_code = 'super_admin',
               facility_id = null,
               department_id = null,
@@ -139,7 +197,8 @@ begin
           where user_id = v_member.user_id;
         else
           delete from public.staff_memberships
-          where user_id = v_member.user_id;
+          where user_id = v_member.user_id
+            and hospital_id = p_hospital_id;
         end if;
       else
         update public.staff_memberships
@@ -160,9 +219,45 @@ begin
         where user_id = v_member.user_id
           and hospital_id = p_hospital_id;
       else
-        delete from public.staff_memberships
-        where user_id = v_member.user_id
-          and hospital_id = p_hospital_id;
+        -- Only delete staff_memberships if no other hospital's historical clinical records reference this user
+        v_has_other_clinical_refs :=
+          exists (select 1 from public.appointments a where a.doctor_user_id = v_member.user_id and a.hospital_id <> p_hospital_id)
+          or exists (select 1 from public.encounters e where e.clinician_user_id = v_member.user_id and e.hospital_id <> p_hospital_id)
+          or exists (select 1 from public.prescriptions p where p.prescriber_user_id = v_member.user_id and p.hospital_id <> p_hospital_id)
+          or exists (select 1 from public.lab_orders lo where lo.ordered_by = v_member.user_id and lo.hospital_id <> p_hospital_id)
+          or exists (
+            select 1
+            from public.lab_results lr
+            join public.lab_orders lo on lo.id = lr.lab_order_id
+            where (lr.recorded_by = v_member.user_id or lr.verified_by = v_member.user_id)
+              and lo.hospital_id <> p_hospital_id
+          );
+
+        if v_has_other_clinical_refs then
+          select coalesce(
+            (select a.hospital_id from public.appointments a where a.doctor_user_id = v_member.user_id and a.hospital_id <> p_hospital_id limit 1),
+            (select e.hospital_id from public.encounters e where e.clinician_user_id = v_member.user_id and e.hospital_id <> p_hospital_id limit 1),
+            (select p.hospital_id from public.prescriptions p where p.prescriber_user_id = v_member.user_id and p.hospital_id <> p_hospital_id limit 1),
+            (select lo.hospital_id from public.lab_orders lo where lo.ordered_by = v_member.user_id and lo.hospital_id <> p_hospital_id limit 1),
+            (select h.id from public.hospitals h where h.id <> p_hospital_id order by h.active desc, h.created_at limit 1)
+          ) into v_fallback_hospital_id;
+
+          if v_fallback_hospital_id is not null then
+            update public.staff_memberships
+            set hospital_id = v_fallback_hospital_id,
+                facility_id = null,
+                department_id = null,
+                active = false,
+                status = 'Inactive',
+                deleted_at = coalesce(deleted_at, now()),
+                updated_at = now()
+            where user_id = v_member.user_id;
+          end if;
+        else
+          delete from public.staff_memberships
+          where user_id = v_member.user_id
+            and hospital_id = p_hospital_id;
+        end if;
       end if;
     end if;
   end loop;
@@ -171,7 +266,74 @@ $$;
 
 revoke all on function private.cleanup_deleted_clinic_access(uuid, boolean) from public, anon, authenticated;
 
--- 2. Enforce active, non-deleted hospital state in private.has_permission
+-- 3. Internal purge routine shared by permanently_delete_platform_clinic and migration cleanup
+-- Deletes child clinical records BEFORE staff_memberships so doctor/clinician FKs never fail.
+create or replace function private.purge_hospital_internal(p_hospital_id uuid)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if p_hospital_id is null then
+    return;
+  end if;
+
+  perform set_config('app.purging_hospital_id', p_hospital_id::text, true);
+
+  delete from public.staff_roles where hospital_id = p_hospital_id;
+  delete from public.invite_tokens where hospital_id = p_hospital_id;
+
+  delete from public.lab_results
+  where lab_order_id in (
+    select id from public.lab_orders where hospital_id = p_hospital_id
+  );
+  delete from public.lab_orders where hospital_id = p_hospital_id;
+
+  delete from public.prescription_items
+  where prescription_id in (
+    select id from public.prescriptions where hospital_id = p_hospital_id
+  );
+  delete from public.prescriptions where hospital_id = p_hospital_id;
+
+  delete from public.documents where hospital_id = p_hospital_id;
+  delete from public.encounters where hospital_id = p_hospital_id;
+  delete from public.appointments where hospital_id = p_hospital_id;
+
+  delete from public.payments where hospital_id = p_hospital_id;
+  delete from public.invoice_items
+  where invoice_id in (
+    select id from public.invoices where hospital_id = p_hospital_id
+  );
+  delete from public.invoices where hospital_id = p_hospital_id;
+
+  delete from public.patient_care_teams
+  where patient_id in (
+    select id from public.patients where hospital_id = p_hospital_id
+  );
+  update public.patients set merged_into_patient_id = null where hospital_id = p_hospital_id;
+  delete from public.patients where hospital_id = p_hospital_id;
+
+  delete from public.notifications where hospital_id = p_hospital_id;
+  delete from public.idempotency_keys where hospital_id = p_hospital_id;
+  delete from public.audit_events where hospital_id = p_hospital_id;
+  delete from public.hospital_subscription_events where hospital_id = p_hospital_id;
+  delete from public.hospital_subscriptions where hospital_id = p_hospital_id;
+
+  perform private.cleanup_deleted_clinic_access(p_hospital_id, false);
+
+  delete from public.departments where hospital_id = p_hospital_id;
+  delete from public.facilities where hospital_id = p_hospital_id;
+  delete from public.audit_events where hospital_id = p_hospital_id;
+  delete from public.hospitals where id = p_hospital_id;
+
+  perform set_config('app.purging_hospital_id', '', true);
+end;
+$$;
+
+revoke all on function private.purge_hospital_internal(uuid) from public, anon, authenticated;
+
+-- 4. Enforce active, non-deleted hospital state in private.has_permission
 create or replace function private.has_permission(permission_name text)
 returns boolean
 language sql
@@ -201,7 +363,7 @@ as $$
   )
 $$;
 
--- 3. Update soft_delete_platform_clinic to delete roles & revoke permissions
+-- 5. Update soft_delete_platform_clinic to delete roles & revoke permissions
 create or replace function public.soft_delete_platform_clinic(p_hospital_id uuid)
 returns void
 language plpgsql
@@ -238,7 +400,7 @@ $$;
 
 grant execute on function public.soft_delete_platform_clinic(uuid) to authenticated;
 
--- 4. Update restore_platform_clinic to rebuild snapshotted roles & memberships if restored
+-- 6. Update restore_platform_clinic to rebuild snapshotted roles & memberships if restored
 create or replace function public.restore_platform_clinic(p_hospital_id uuid)
 returns void
 language plpgsql
@@ -311,7 +473,7 @@ $$;
 
 grant execute on function public.restore_platform_clinic(uuid) to authenticated;
 
--- 5. Update permanently_delete_platform_clinic to cleanly purge all roles, invites, and clinical data
+-- 7. Update permanently_delete_platform_clinic to invoke private.purge_hospital_internal
 create or replace function public.permanently_delete_platform_clinic(p_hospital_id uuid)
 returns void
 language plpgsql
@@ -327,53 +489,13 @@ begin
     raise exception 'Clinic not found' using errcode = 'P0002';
   end if;
 
-  perform private.cleanup_deleted_clinic_access(p_hospital_id, false);
-
-  delete from public.lab_results
-  where lab_order_id in (
-    select id from public.lab_orders where hospital_id = p_hospital_id
-  );
-  delete from public.lab_orders where hospital_id = p_hospital_id;
-
-  delete from public.prescription_items
-  where prescription_id in (
-    select id from public.prescriptions where hospital_id = p_hospital_id
-  );
-  delete from public.prescriptions where hospital_id = p_hospital_id;
-
-  delete from public.documents where hospital_id = p_hospital_id;
-  delete from public.encounters where hospital_id = p_hospital_id;
-  delete from public.appointments where hospital_id = p_hospital_id;
-
-  delete from public.payments where hospital_id = p_hospital_id;
-  delete from public.invoice_items
-  where invoice_id in (
-    select id from public.invoices where hospital_id = p_hospital_id
-  );
-  delete from public.invoices where hospital_id = p_hospital_id;
-
-  delete from public.patient_care_teams
-  where patient_id in (
-    select id from public.patients where hospital_id = p_hospital_id
-  );
-  update public.patients set merged_into_patient_id = null where hospital_id = p_hospital_id;
-  delete from public.patients where hospital_id = p_hospital_id;
-
-  delete from public.notifications where hospital_id = p_hospital_id;
-  delete from public.idempotency_keys where hospital_id = p_hospital_id;
-  delete from public.audit_events where hospital_id = p_hospital_id;
-  delete from public.hospital_subscription_events where hospital_id = p_hospital_id;
-  delete from public.hospital_subscriptions where hospital_id = p_hospital_id;
-  delete from public.departments where hospital_id = p_hospital_id;
-  delete from public.facilities where hospital_id = p_hospital_id;
-
-  delete from public.hospitals where id = p_hospital_id;
+  perform private.purge_hospital_internal(p_hospital_id);
 end;
 $$;
 
 grant execute on function public.permanently_delete_platform_clinic(uuid) to authenticated;
 
--- 6. Exclude deleted or purged clinics from list_current_staff()
+-- 8. Exclude deleted or purged clinics from list_current_staff()
 create or replace function public.list_current_staff()
 returns table (
   user_id uuid,
@@ -520,7 +642,8 @@ $$;
 
 grant execute on function public.list_current_staff() to authenticated;
 
--- 7. Immediately clean up roles, invites, and stale memberships for any clinics already deleted/purged
+-- 9. Clean up roles, invites, and stale memberships for soft-deleted clinics,
+-- and finish purging clinics previously marked purged = 'true'.
 do $$
 declare
   v_hospital record;
@@ -532,8 +655,13 @@ begin
     from public.hospitals h
     where coalesce(h.configuration, '{}'::jsonb) ? 'deleted_at'
        or coalesce(h.configuration->>'purged', 'false') = 'true'
+    order by (coalesce(h.configuration->>'purged', 'false') = 'true') desc
   loop
-    perform private.cleanup_deleted_clinic_access(v_hospital.id, not v_hospital.is_purged);
+    if v_hospital.is_purged then
+      perform private.purge_hospital_internal(v_hospital.id);
+    else
+      perform private.cleanup_deleted_clinic_access(v_hospital.id, true);
+    end if;
   end loop;
 
   delete from public.staff_roles sr

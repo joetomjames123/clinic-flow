@@ -28,7 +28,15 @@ test("deleted-clinic migration deletes roles and permissions for deleted clinics
   );
   assert.match(
     migrationSource,
-    /create or replace function public\.permanently_delete_platform_clinic\(p_hospital_id uuid\)[\s\S]*?perform private\.cleanup_deleted_clinic_access\(p_hospital_id, false\);/,
+    /create or replace function private\.purge_hospital_internal\(p_hospital_id uuid\)/,
+  );
+  assert.match(
+    migrationSource,
+    /create or replace function public\.permanently_delete_platform_clinic\(p_hospital_id uuid\)[\s\S]*?perform private\.purge_hospital_internal\(p_hospital_id\);/,
+  );
+  assert.match(
+    migrationSource,
+    /set_config\('app\.purging_hospital_id'/,
   );
   assert.match(
     migrationSource,
@@ -36,7 +44,7 @@ test("deleted-clinic migration deletes roles and permissions for deleted clinics
   );
   assert.match(
     migrationSource,
-    /perform private\.cleanup_deleted_clinic_access\(v_hospital\.id, not v_hospital\.is_purged\);/,
+    /if v_hospital\.is_purged then[\s\S]*?perform private\.purge_hospital_internal\(v_hospital\.id\);[\s\S]*?else[\s\S]*?perform private\.cleanup_deleted_clinic_access\(v_hospital\.id, true\);/,
   );
 });
 
