@@ -3,6 +3,7 @@ import type { AuthChangeEvent, AuthError, Session, User } from "@supabase/supaba
 import { getSupabaseBrowserClient } from "./supabase/client";
 import { supabaseConfig } from "./supabase/config";
 import { verifyRegisteredAccount, updateRegisteredPassword, getRegisteredAccount } from "./account-store";
+import { isBannedAuthError, resolveBannedLoginErrorMessage } from "./banned-login";
 
 export type Role = "super_admin" | "clinic_admin" | "doctor" | "receptionist";
 
@@ -436,11 +437,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         login: async (email, password) => {
           const cleanEmail = email.trim();
           if (supabaseConfig.configured) {
-            const { data, error } = await getSupabaseBrowserClient().auth.signInWithPassword({
+            const client = getSupabaseBrowserClient();
+            const { data, error } = await client.auth.signInWithPassword({
               email: cleanEmail,
               password,
             });
             if (error) {
+              if (!supabaseConfig.demoMode && isBannedAuthError(error)) {
+                throw new Error(await resolveBannedLoginErrorMessage(client, cleanEmail, password));
+              }
               if (!supabaseConfig.demoMode) {
                 throw new Error(error.message || "Invalid email or password.");
               }
