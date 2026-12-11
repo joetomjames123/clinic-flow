@@ -16,6 +16,8 @@ import {
   evaluateStaffInviteStatus,
   getStaffEmailRoleClinicKey,
   getStaffMemberKey,
+  resolveSelectedStaffUserIds,
+  toggleStaffSelectionKey,
 } from "@/lib/workspace-data";
 import { UserMinus, UserPlus, Eye, EyeOff, Building2, ShieldCheck, Stethoscope, UserCog, Mail, Phone, Trash2, RotateCw, Send, CheckSquare, AlertTriangle, CheckCircle2, Check, Copy, KeyRound, Pencil, Search } from "lucide-react";
 import { toast } from "sonner";
@@ -647,35 +649,30 @@ function UsersPage() {
   );
 
   const allSelected =
-    deletableStaff.length > 0 && deletableStaff.every((m) => selectedIds.has(m.id));
+    deletableStaff.length > 0 && deletableStaff.every((m) => selectedIds.has(getStaffMemberKey(m)));
   const someSelected =
-    deletableStaff.some((m) => selectedIds.has(m.id));
+    deletableStaff.some((m) => selectedIds.has(getStaffMemberKey(m)));
 
   const toggleSelectAll = () => {
     if (allSelected) {
       setSelectedIds(new Set());
     } else {
-      setSelectedIds(new Set(deletableStaff.map((m) => m.id)));
+      setSelectedIds(new Set(deletableStaff.map((m) => getStaffMemberKey(m))));
     }
   };
 
-  const toggleSelectOne = (id: string) => {
-    const next = new Set(selectedIds);
-    if (next.has(id)) {
-      next.delete(id);
-    } else {
-      next.add(id);
-    }
-    setSelectedIds(next);
+  const toggleSelectOne = (memberKey: string) => {
+    setSelectedIds((prev) => toggleStaffSelectionKey(prev, memberKey));
   };
 
   const handleBulkSoftDelete = async () => {
     if (selectedIds.size === 0) return;
     setIsBulkDeleting(true);
     try {
-      const ids = Array.from(selectedIds);
+      const ids = resolveSelectedStaffUserIds(deletableStaff, selectedIds);
+      if (ids.length === 0) return;
       await bulkSoftDeleteStaff(ids);
-      toast.success(`${ids.length} user${ids.length === 1 ? "" : "s"} moved to Trash`);
+      toast.success(`${selectedIds.size} user${selectedIds.size === 1 ? "" : "s"} moved to Trash`);
       setSelectedIds(new Set());
       setShowBulkDeleteDialog(false);
     } catch (error) {
@@ -691,7 +688,10 @@ function UsersPage() {
       await softDeleteStaff(deleteTarget.id);
       setSelectedIds((prev) => {
         const next = new Set(prev);
-        next.delete(deleteTarget.id);
+        next.delete(getStaffMemberKey(deleteTarget));
+        deletableStaff
+          .filter((m) => m.id === deleteTarget.id)
+          .forEach((m) => next.delete(getStaffMemberKey(m)));
         return next;
       });
       toast.success(`${deleteTarget.name} has been moved to Trash.`);
@@ -1172,17 +1172,18 @@ function UsersPage() {
           </TableHeader>
           <TableBody>
             {displayedUsers.map((member) => {
+              const memberSelectionKey = getStaffMemberKey(member);
               const assignedClinic = member.role === "super_admin" ? null : (member.clinicId ? clinicMap.get(member.clinicId) : null);
               return (
-                <TableRow key={`${member.id}-${member.role}-${member.clinicId || "platform"}`} className="hover:bg-muted/30">
+                <TableRow key={memberSelectionKey} className="hover:bg-muted/30">
                   {canManageUsers && (
                     <TableCell className="w-12 text-center">
                       <input
                         type="checkbox"
                         aria-label={`Select ${member.name}`}
-                        checked={selectedIds.has(member.id)}
+                        checked={selectedIds.has(memberSelectionKey)}
                         disabled={!canDeleteMember(member)}
-                        onChange={() => toggleSelectOne(member.id)}
+                        onChange={() => toggleSelectOne(memberSelectionKey)}
                         className="h-4 w-4 rounded border-gray-300 text-primary focus:ring-primary cursor-pointer accent-primary disabled:opacity-30 disabled:cursor-not-allowed"
                       />
                     </TableCell>

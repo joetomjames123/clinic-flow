@@ -39,6 +39,31 @@ export function getStaffMemberKey(
   return `${member.id}-${member.role}-${getStaffScopeClinicKey(member)}`;
 }
 
+export function toggleStaffSelectionKey(
+  selectedKeys: ReadonlySet<string>,
+  memberKey: string,
+): Set<string> {
+  const next = new Set(selectedKeys);
+  if (next.has(memberKey)) {
+    next.delete(memberKey);
+  } else {
+    next.add(memberKey);
+  }
+  return next;
+}
+
+export function resolveSelectedStaffUserIds<
+  T extends Pick<StaffVisibilityMember, "id" | "role" | "clinicId" | "previousClinicId">,
+>(members: readonly T[], selectedKeys: ReadonlySet<string>): string[] {
+  return Array.from(
+    new Set(
+      members
+        .filter((member) => selectedKeys.has(getStaffMemberKey(member)))
+        .map((member) => member.id),
+    ),
+  );
+}
+
 export function getStaffEmailRoleClinicKey(
   member: Pick<StaffVisibilityMember, "email" | "role" | "clinicId" | "previousClinicId">,
 ): string {

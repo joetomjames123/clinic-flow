@@ -32,7 +32,9 @@ import {
   getStaffMemberKey,
   getStaffScopeClinicKey,
   resolveInviteTimeFromSources,
+  resolveSelectedStaffUserIds,
   shouldApplyEmailSoftDeleteFallback,
+  toggleStaffSelectionKey,
   type SentInvitationCacheRecord,
 } from "./staff-visibility";
 
@@ -41,6 +43,8 @@ export {
   getStaffEmailRoleClinicKey,
   getStaffMemberKey,
   getStaffScopeClinicKey,
+  resolveSelectedStaffUserIds,
+  toggleStaffSelectionKey,
 };
 import {
   deactivateClinicAccounts,

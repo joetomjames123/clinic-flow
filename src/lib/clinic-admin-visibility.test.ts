@@ -8,7 +8,9 @@ import {
   getStaffInvitedAtStorageKey,
   getStaffMemberKey,
   resolveInviteTimeFromSources,
+  resolveSelectedStaffUserIds,
   shouldApplyEmailSoftDeleteFallback,
+  toggleStaffSelectionKey,
   type StaffVisibilityMember,
 } from "./staff-visibility.ts";
 
@@ -156,4 +158,46 @@ test("users page, workspace data provider, and invite RPCs scope dedup and invit
   assert.match(migrationSource, /and newer\.role_code = invite\.role_code/);
   assert.match(migrationSource, /and role_code = p_role_code/);
   assert.match(edgeFnSource, /\.eq\("role_code", roleCode\)/);
+
+  assert.match(usersSource, /checked=\{selectedIds\.has\(memberSelectionKey\)\}/);
+  assert.match(usersSource, /onChange=\{\(\) => toggleSelectOne\(memberSelectionKey\)\}/);
+  assert.doesNotMatch(usersSource, /selectedIds\.has\(m\.id\)/);
+  assert.doesNotMatch(usersSource, /selectedIds\.has\(member\.id\)/);
+});
+
+test("selecting a single role of a multi-role user selects only that role key and not sibling roles", () => {
+  const clinicAdminRole: StaffVisibilityMember = {
+    id: "user-1",
+    clinicId: "clinic-a",
+    email: "joe@clinicflow.in",
+    role: "clinic_admin",
+    status: "Active",
+  };
+  const doctorRole: StaffVisibilityMember = {
+    id: "user-1",
+    clinicId: "clinic-a",
+    email: "joe@clinicflow.in",
+    role: "doctor",
+    status: "Active",
+  };
+  const secondClinicAdminRole: StaffVisibilityMember = {
+    id: "user-1",
+    clinicId: "clinic-b",
+    email: "joe@clinicflow.in",
+    role: "clinic_admin",
+    status: "Active",
+  };
+
+  const rows = [clinicAdminRole, doctorRole, secondClinicAdminRole];
+  const selected = toggleStaffSelectionKey(new Set(), getStaffMemberKey(doctorRole));
+
+  assert.equal(selected.size, 1);
+  assert.equal(selected.has(getStaffMemberKey(doctorRole)), true);
+  assert.equal(selected.has(getStaffMemberKey(clinicAdminRole)), false);
+  assert.equal(selected.has(getStaffMemberKey(secondClinicAdminRole)), false);
+  assert.deepEqual(resolveSelectedStaffUserIds(rows, selected), ["user-1"]);
+
+  const deselected = toggleStaffSelectionKey(selected, getStaffMemberKey(doctorRole));
+  assert.equal(deselected.size, 0);
+  assert.deepEqual(resolveSelectedStaffUserIds(rows, deselected), []);
 });
