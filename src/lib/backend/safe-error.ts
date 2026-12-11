@@ -25,6 +25,7 @@ const SAFE_MESSAGE_PATTERNS: ReadonlyArray<RegExp> = [
   /^Clinical admin/,
   /^Create an active facility/,
   /^Database update required:/,
+  /^Diagnosis is required$/,
   /^Diagnosis and at least one medicine are required$/,
   /^Doctor is not active/,
   /^Email and full name/,

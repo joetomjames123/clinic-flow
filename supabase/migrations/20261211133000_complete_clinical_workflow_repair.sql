@@ -1512,10 +1512,9 @@ begin
   end if;
 
   if nullif(trim(p_diagnosis), '') is null
-    or jsonb_typeof(p_medicines) <> 'array'
-    or jsonb_array_length(p_medicines) = 0
+    or jsonb_typeof(coalesce(p_medicines, '[]'::jsonb)) <> 'array'
   then
-    raise exception 'Diagnosis and at least one medicine are required'
+    raise exception 'Diagnosis is required'
       using errcode = '22023';
   end if;
 
@@ -1559,31 +1558,33 @@ begin
   )
   returning id into prescription_id;
 
-  insert into public.prescription_items (
-    prescription_id,
-    medicine_name,
-    dosage,
-    frequency,
-    duration,
-    instructions
-  )
-  select
-    prescription_id,
-    trim(item ->> 'name'),
-    trim(item ->> 'dosage'),
-    trim(item ->> 'frequency'),
-    trim(item ->> 'duration'),
-    nullif(trim(item ->> 'instructions'), '')
-  from jsonb_array_elements(p_medicines) item
-  where nullif(trim(item ->> 'name'), '') is not null
-    and nullif(trim(item ->> 'dosage'), '') is not null
-    and nullif(trim(item ->> 'frequency'), '') is not null
-    and nullif(trim(item ->> 'duration'), '') is not null;
+  if jsonb_array_length(coalesce(p_medicines, '[]'::jsonb)) > 0 then
+    insert into public.prescription_items (
+      prescription_id,
+      medicine_name,
+      dosage,
+      frequency,
+      duration,
+      instructions
+    )
+    select
+      prescription_id,
+      trim(item ->> 'name'),
+      trim(item ->> 'dosage'),
+      trim(item ->> 'frequency'),
+      trim(item ->> 'duration'),
+      nullif(trim(item ->> 'instructions'), '')
+    from jsonb_array_elements(coalesce(p_medicines, '[]'::jsonb)) item
+    where nullif(trim(item ->> 'name'), '') is not null
+      and nullif(trim(item ->> 'dosage'), '') is not null
+      and nullif(trim(item ->> 'frequency'), '') is not null
+      and nullif(trim(item ->> 'duration'), '') is not null;
 
-  get diagnostics inserted_items = row_count;
-  if inserted_items <> jsonb_array_length(p_medicines) then
-    raise exception 'Every medicine requires name, dosage, frequency, and duration'
-      using errcode = '22023';
+    get diagnostics inserted_items = row_count;
+    if inserted_items <> jsonb_array_length(coalesce(p_medicines, '[]'::jsonb)) then
+      raise exception 'Every medicine requires name, dosage, frequency, and duration'
+        using errcode = '22023';
+    end if;
   end if;
 
   update public.prescriptions

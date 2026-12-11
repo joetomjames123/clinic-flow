@@ -39,7 +39,7 @@ function NewPrescription() {
   const navigate = useNavigate();
   const { user } = useAuth();
   const {
-    patients, doctors, prescriptions, labReports, searchPatients, getPatient,
+    clinics, patients, doctors, prescriptions, labReports, searchPatients, getPatient,
     savePrescription, saveLabReports,
   } = useWorkspaceData();
   const patientOptions = toPatientOptions(patients);
@@ -65,7 +65,9 @@ function NewPrescription() {
   const [doctor, setDoctor] = useState<DoctorOption | null>(
     seed
       ? doctorOptions.find(d => d.raw.name === seed.doctor) ?? null
-      : doctorOptions.length > 0 ? doctorOptions[0] : null
+      : isLabMode
+        ? null
+        : doctorOptions.length > 0 ? doctorOptions[0] : null
   );
   const [presentingComplaints, setPresentingComplaints] = useState(seed?.presentingComplaints ?? "");
   const [pastIllnessHistory, setPastIllnessHistory] = useState(seed?.pastIllnessHistory ?? "");
@@ -105,6 +107,12 @@ function NewPrescription() {
   const [attachedFile, setAttachedFile] = useState<{ name: string; size: string; dataUrl?: string } | null>(null);
 
   useEffect(() => {
+    if (isLabMode && !seed) {
+      setDoctor(null);
+    }
+  }, [isLabMode, seed]);
+
+  useEffect(() => {
     if (!patientParam || patient?.id === patientParam) return;
     void getPatient(patientParam).then((result) => {
       if (result) setPatient(toPatientOptions([result])[0]);
@@ -133,6 +141,10 @@ function NewPrescription() {
 
   const update = (i: number, k: keyof Med, v: string) =>
     setMeds(meds.map((m, idx) => (idx === i ? { ...m, [k]: v } : m)));
+
+  const enteredMeds = meds.filter(
+    (m) => m.name.trim() || m.dosage.trim() || m.frequency.trim() || m.duration.trim(),
+  );
 
   const addLab = () => {
     if (!newLab.test.trim()) { toast.error("Test name required"); return; }
@@ -172,7 +184,14 @@ function NewPrescription() {
     }
     if (!doctor) { toast.error("Please select a doctor"); return; }
     if (!diagnosis.trim()) { toast.error("Diagnosis is required"); return; }
-    if (meds.length === 0 || !meds[0].name.trim()) { toast.error("Add at least one medicine"); return; }
+    if (
+      enteredMeds.some(
+        (m) => !m.name.trim() || !m.dosage.trim() || !m.frequency.trim() || !m.duration.trim(),
+      )
+    ) {
+      toast.error("Complete name, dosage, frequency, and duration for each added medicine");
+      return;
+    }
     setIsSaving(true);
     try {
       const combinedNotes = [
@@ -194,7 +213,7 @@ function NewPrescription() {
         treatmentNotes: treatmentNotes.trim() || undefined,
         notes: combinedNotes || undefined,
         followUp: followup || undefined,
-        medicines: meds,
+        medicines: enteredMeds,
       });
       if (labs.length) {
         await saveLabReports(labs.map(report => ({
@@ -231,7 +250,7 @@ function NewPrescription() {
         ${notes ? `<div class="section"><div class="label">Additional Notes</div><div class="val">${notes}</div></div>` : ""}
         ${followup ? `<div class="row"><b>Follow-up Date</b><span>${followup}</span></div>` : ""}
       </div>
-      <h3>Prescribed Medicines (Rx)</h3>
+      ${enteredMeds.length > 0 ? `<h3>Prescribed Medicines (Rx)</h3>
       <table>
         <thead>
           <tr>
@@ -242,9 +261,9 @@ function NewPrescription() {
           </tr>
         </thead>
         <tbody>
-          ${meds.map(m => `<tr><td><b>${m.name}</b></td><td>${m.dosage}</td><td>${m.frequency}</td><td>${m.duration}</td></tr>`).join("")}
+          ${enteredMeds.map(m => `<tr><td><b>${m.name}</b></td><td>${m.dosage}</td><td>${m.frequency}</td><td>${m.duration}</td></tr>`).join("")}
         </tbody>
-      </table>
+      </table>` : ""}
     `, `Prescription ${edit ?? ""}`);
   };
 
@@ -256,7 +275,7 @@ function NewPrescription() {
       date: new Date().toLocaleDateString(),
       diagnosis,
       followUp: followup,
-      medicines: meds,
+      medicines: enteredMeds,
       clinicName: user?.clinic,
       presentingComplaints,
       pastIllnessHistory,
@@ -298,7 +317,7 @@ function NewPrescription() {
       clinicalFindings.trim() ? `Clinical Findings:\n${clinicalFindings.trim()}` : "",
       `Diagnosis:\n${diagnosis}`,
       treatmentNotes.trim() ? `Treatment Notes:\n${treatmentNotes.trim()}` : "",
-      `Medicines:\n${meds.map(m => `• ${m.name} — ${m.dosage} ${m.frequency} × ${m.duration}`).join("\n")}`,
+      enteredMeds.length > 0 ? `Medicines:\n${enteredMeds.map(m => `• ${m.name} — ${m.dosage} ${m.frequency} × ${m.duration}`).join("\n")}` : "",
       followup ? `Follow-up: ${followup}` : "",
     ].filter(Boolean);
     const msg = parts.join("\n\n");
@@ -632,14 +651,18 @@ function NewPrescription() {
             )}
             <div className="mt-4">
               <div className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Rx</div>
-              <ol className="mt-1 space-y-1.5 text-sm">
-                {meds.map((m, i) => (
-                  <li key={i} className="rounded-lg bg-muted/40 px-3 py-2">
-                    <div className="font-semibold">{m.name || "—"}</div>
-                    <div className="text-xs text-muted-foreground">{m.dosage} · {m.frequency} · {m.duration}</div>
-                  </li>
-                ))}
-              </ol>
+              {enteredMeds.length > 0 ? (
+                <ol className="mt-1 space-y-1.5 text-sm">
+                  {enteredMeds.map((m, i) => (
+                    <li key={i} className="rounded-lg bg-muted/40 px-3 py-2">
+                      <div className="font-semibold">{m.name || "—"}</div>
+                      <div className="text-xs text-muted-foreground">{m.dosage} · {m.frequency} · {m.duration}</div>
+                    </li>
+                  ))}
+                </ol>
+              ) : (
+                <div className="mt-1 text-xs text-muted-foreground">No medicines added (optional)</div>
+              )}
             </div>
             {followup && <div className="mt-3 text-sm"><span className="text-muted-foreground">Follow-up:</span> <span className="font-semibold">{followup}</span></div>}
             <div className="mt-6 flex gap-2">

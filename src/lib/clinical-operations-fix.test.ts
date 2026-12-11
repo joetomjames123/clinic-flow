@@ -117,3 +117,28 @@ test("repository prefers matching active hospital doctor rows and makes targeted
   assert.match(repoSource, /Failed to load doctor names:/);
   assert.match(repoSource, /falling back to snapshot load:/);
 });
+
+test("prescription page destructures clinics, allows optional medicines, and leaves lab-mode doctor unselected", async () => {
+  const rxPageSource = await readFile(
+    new URL("../routes/app.prescriptions.new.tsx", import.meta.url),
+    "utf8",
+  );
+  const optionalMedMigration = await readFile(
+    new URL(
+      "../../supabase/migrations/20261211140000_allow_optional_prescription_medicines.sql",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+
+  assert.match(rxPageSource, /\bclinics\b[\s\S]*?useWorkspaceData\(\)/);
+  assert.match(rxPageSource, /isLabMode\s*\?\s*null/);
+  assert.match(rxPageSource, /if\s*\(isLabMode\s*&&\s*!seed\)\s*\{\s*setDoctor\(null\);/);
+  assert.doesNotMatch(rxPageSource, /Add at least one medicine/);
+  assert.match(optionalMedMigration, /raise exception 'Diagnosis is required'/);
+  assert.match(optionalMedMigration, /jsonb_array_length\(coalesce\(p_medicines, '\[\]'::jsonb\)\) > 0/);
+  assert.equal(
+    toSafeBackendError({ code: "22023", message: "Diagnosis is required" }).message,
+    "Diagnosis is required",
+  );
+});
