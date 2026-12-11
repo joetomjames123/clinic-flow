@@ -1166,6 +1166,7 @@ begin
     and v_auth_hospital_id = private.current_hospital_id()
     and private.has_permission('people.manage') then
     v_actor_role := 'clinic_admin';
+    v_target_hospital_id := coalesce(v_target_hospital_id, private.current_hospital_id());
   else
     raise exception 'Access denied: insufficient permissions to manage staff' using errcode = '42501';
   end if;
@@ -1433,6 +1434,7 @@ begin
     and v_auth_hospital_id = private.current_hospital_id()
     and private.has_permission('people.manage') then
     v_actor_role := 'clinic_admin';
+    v_target_hospital_id := coalesce(v_target_hospital_id, private.current_hospital_id());
   else
     raise exception 'Access denied: insufficient permissions to manage staff' using errcode = '42501';
   end if;
@@ -1702,6 +1704,7 @@ begin
     and v_auth_hospital_id = private.current_hospital_id()
     and private.has_permission('people.manage') then
     v_actor_role := 'clinic_admin';
+    v_target_hospital_id := coalesce(v_target_hospital_id, private.current_hospital_id());
   else
     raise exception 'Access denied: insufficient permissions to manage staff' using errcode = '42501';
   end if;
