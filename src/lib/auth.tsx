@@ -83,7 +83,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       { data: profile, error: profileError },
       { data: membershipData, error: membershipError },
       { data: platformAdminData, error: platformAdminError },
-      { data: staffRolesData },
+      staffRolesPrimaryRes,
     ] = await Promise.all([
       supabase.from("profiles").select("display_name, email").eq("id", authUser.id).maybeSingle(),
       supabase
@@ -96,9 +96,29 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         .eq("user_id", authUser.id),
       supabase
         .from("staff_roles")
-        .select("hospital_id, role_code")
-        .eq("user_id", authUser.id),
+        .select("hospital_id, role_code, deleted_at")
+        .eq("user_id", authUser.id)
+        .is("deleted_at", null),
     ]);
+
+    type StaffRoleQueryRow = {
+      hospital_id: string;
+      role_code: string;
+      deleted_at?: string | null;
+    };
+
+    let staffRolesData = (staffRolesPrimaryRes.data ?? null) as StaffRoleQueryRow[] | null;
+    if (
+      staffRolesPrimaryRes.error &&
+      (staffRolesPrimaryRes.error.code === "42703" || staffRolesPrimaryRes.error.message?.includes("deleted_at"))
+    ) {
+      const fallbackRolesRes = await supabase
+        .from("staff_roles")
+        .select("hospital_id, role_code")
+        .eq("user_id", authUser.id);
+      const fallbackRows = (fallbackRolesRes.data ?? null) as Array<{ hospital_id: string; role_code: string }> | null;
+      staffRolesData = fallbackRows ? fallbackRows.map((row) => ({ ...row, deleted_at: null })) : null;
+    }
 
     if (profileError) {
       console.warn("Profile query error:", profileError.message);
@@ -119,10 +139,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       deleted_at?: string | null;
       status?: string;
     }>;
-    const staffRoles = (staffRolesData ?? []) as Array<{
-      hospital_id: string;
-      role_code: string;
-    }>;
+    const staffRoles = staffRolesData ?? [];
 
     // Check if user is banned or permanently deleted
     const isBannedOrDeleted =
@@ -136,7 +153,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       throw new Error("This user account has been deactivated or deleted");
     }
 
-    const isPlatformAdmin = Boolean(platformAdminData?.some((pa) => pa.active !== false));
+    const platformAdmins = (platformAdminData ?? []) as Array<{ active?: boolean | null }>;
+    const isPlatformAdmin = Boolean(platformAdmins.some((pa) => pa.active !== false));
     const isSuperAdmin =
       isPlatformAdmin ||
       memberships.some((m) => m.role_code === "super_admin") ||

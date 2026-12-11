@@ -11,14 +11,30 @@ export interface StaffVisibilityMember {
   deletedAt?: string;
 }
 
+export interface StaffActionScope {
+  role?: string;
+  clinicId?: string | null;
+  previousClinicId?: string | null;
+  email?: string;
+}
+
+export interface StaffRoleTarget extends StaffActionScope {
+  userId: string;
+}
+
 export interface SoftDeleteCacheEntry {
+  deletedAt?: string;
   previousClinicId?: string | null;
   member?: {
+    id?: string;
     email?: string;
     clinicId?: string | null;
+    previousClinicId?: string | null;
     role?: string;
   } | null;
 }
+
+const SCOPED_STAFF_STORAGE_KEY_RE = /^.+-(super_admin|clinic_admin|doctor|receptionist|unassigned)-.+$/;
 
 export interface SentInvitationCacheRecord {
   recipientEmail?: string;
@@ -62,6 +78,224 @@ export function resolveSelectedStaffUserIds<
         .map((member) => member.id),
     ),
   );
+}
+
+export function toStaffRoleTarget(
+  input: string | StaffRoleTarget,
+  scope?: StaffActionScope,
+): StaffRoleTarget {
+  if (typeof input === "string") {
+    return {
+      userId: input,
+      ...scope,
+    };
+  }
+  return {
+    ...scope,
+    ...input,
+  };
+}
+
+export function resolveSelectedStaffTargets<
+  T extends Pick<StaffVisibilityMember, "id" | "role" | "clinicId" | "previousClinicId" | "email">,
+>(members: readonly T[], selectedKeys: ReadonlySet<string>): StaffRoleTarget[] {
+  const seen = new Set<string>();
+  const targets: StaffRoleTarget[] = [];
+  for (const member of members) {
+    const key = getStaffMemberKey(member);
+    if (!selectedKeys.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    targets.push({
+      userId: member.id,
+      role: member.role,
+      clinicId: member.clinicId,
+      previousClinicId: member.previousClinicId,
+      email: member.email,
+    });
+  }
+  return targets;
+}
+
+export function isScopedStaffStorageKey(key: string): boolean {
+  return SCOPED_STAFF_STORAGE_KEY_RE.test(key);
+}
+
+export function doesStaffMemberMatchTarget(
+  member: Pick<StaffVisibilityMember, "id" | "role" | "clinicId" | "previousClinicId" | "email">,
+  target: StaffRoleTarget,
+): boolean {
+  const normalizedTargetEmail = target.email?.trim().toLowerCase();
+  const normalizedMemberEmail = member.email?.trim().toLowerCase();
+  const identityMatches =
+    member.id === target.userId ||
+    Boolean(normalizedTargetEmail && normalizedMemberEmail && normalizedMemberEmail === normalizedTargetEmail);
+
+  if (!target.role) {
+    return member.id === target.userId;
+  }
+
+  if (member.role !== target.role) {
+    return false;
+  }
+
+  if (target.role !== "super_admin" && (target.clinicId !== undefined || target.previousClinicId !== undefined)) {
+    const targetScope = getStaffScopeClinicKey({
+      role: target.role,
+      clinicId: target.clinicId ?? null,
+      previousClinicId: target.previousClinicId,
+    });
+    const memberScope = getStaffScopeClinicKey(member);
+    if (targetScope !== memberScope) {
+      return false;
+    }
+  }
+
+  return identityMatches;
+}
+
+export function findMatchingSoftDeleteEntry<T extends SoftDeleteCacheEntry>(
+  storedSoft: Record<string, T>,
+  member: Pick<StaffVisibilityMember, "id" | "role" | "clinicId" | "previousClinicId" | "email" | "status" | "deletedAt">,
+): T | undefined {
+  const scopedKey = getStaffMemberKey(member);
+  if (storedSoft[scopedKey]) {
+    return storedSoft[scopedKey];
+  }
+
+  const normalizedEmail = member.email?.trim().toLowerCase();
+  const memberScope = getStaffScopeClinicKey(member);
+
+  for (const entry of Object.values(storedSoft)) {
+    if (!entry?.member?.role) continue;
+    if (entry.member.role !== member.role) continue;
+    const entryScope = getStaffScopeClinicKey({
+      role: entry.member.role,
+      clinicId: entry.member.clinicId ?? null,
+      previousClinicId: entry.member.previousClinicId ?? entry.previousClinicId,
+    });
+    if (entryScope !== memberScope) continue;
+    const entryEmail = entry.member.email?.trim().toLowerCase();
+    if (
+      (entry.member.id && entry.member.id === member.id) ||
+      (normalizedEmail && entryEmail && entryEmail === normalizedEmail)
+    ) {
+      return entry;
+    }
+  }
+
+  const legacyEmailEntry = normalizedEmail ? storedSoft[normalizedEmail] : undefined;
+  if (shouldApplyEmailSoftDeleteFallback(member, legacyEmailEntry)) {
+    return legacyEmailEntry;
+  }
+
+  return undefined;
+}
+
+export function normalizeSoftDeletedStaffMap<T extends SoftDeleteCacheEntry>(
+  raw: Record<string, T>,
+  now = Date.now(),
+): { normalized: Record<string, T>; changed: boolean; expiredKeys: string[] } {
+  const normalized: Record<string, T> = {};
+  const expiredKeys: string[] = [];
+  let changed = false;
+
+  for (const [key, item] of Object.entries(raw)) {
+    if (!item || !item.deletedAt) {
+      changed = true;
+      continue;
+    }
+    const deletedMs = new Date(item.deletedAt).getTime();
+    const daysOld = Number.isNaN(deletedMs) ? 0 : (now - deletedMs) / (1000 * 60 * 60 * 24);
+    if (daysOld >= 60) {
+      changed = true;
+      if (isScopedStaffStorageKey(key)) {
+        expiredKeys.push(key);
+      } else if (item.member?.role && item.member?.id) {
+        expiredKeys.push(
+          getStaffMemberKey({
+            id: item.member.id,
+            role: item.member.role,
+            clinicId: item.member.clinicId ?? null,
+            previousClinicId: item.member.previousClinicId ?? item.previousClinicId,
+          }),
+        );
+      }
+      continue;
+    }
+
+    if (isScopedStaffStorageKey(key)) {
+      normalized[key] = item;
+      continue;
+    }
+
+    // Migrate legacy un-scoped ID/email keys into a role+clinic scoped key, or drop unscoped orphans
+    changed = true;
+    if (item.member?.role && item.member?.id) {
+      const migratedKey = getStaffMemberKey({
+        id: item.member.id,
+        role: item.member.role,
+        clinicId: item.member.clinicId ?? null,
+        previousClinicId: item.member.previousClinicId ?? item.previousClinicId,
+      });
+      if (!normalized[migratedKey]) {
+        normalized[migratedKey] = item;
+      }
+    }
+  }
+
+  return { normalized, changed, expiredKeys };
+}
+
+export function normalizePermDeletedStaffIds(
+  ids: readonly string[],
+): { normalized: string[]; changed: boolean } {
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  let changed = false;
+
+  for (const id of ids) {
+    if (!isScopedStaffStorageKey(id)) {
+      changed = true;
+      continue;
+    }
+    if (seen.has(id)) {
+      changed = true;
+      continue;
+    }
+    seen.add(id);
+    normalized.push(id);
+  }
+
+  return { normalized, changed };
+}
+
+export function hasOtherActiveStaffRoles<
+  T extends Pick<StaffVisibilityMember, "id" | "role" | "clinicId" | "previousClinicId" | "email" | "status" | "deletedAt">,
+>(members: readonly T[], email: string, excludedTargets: readonly StaffRoleTarget[]): boolean {
+  const normalizedEmail = email.trim().toLowerCase();
+  if (!normalizedEmail) return false;
+  return members.some((member) => {
+    if (member.email?.trim().toLowerCase() !== normalizedEmail) return false;
+    if (member.deletedAt || member.status === "Inactive") return false;
+    return !excludedTargets.some((target) => doesStaffMemberMatchTarget(member, target));
+  });
+}
+
+export function findMatchingStaffRoleMember<
+  T extends Pick<StaffVisibilityMember, "id" | "role" | "clinicId" | "previousClinicId" | "email">,
+>(
+  members: readonly T[],
+  lookup: { id: string; role: string; clinicId?: string | null; email?: string },
+): T | undefined {
+  const normalizedEmail = lookup.email?.trim().toLowerCase();
+  return members.find((member) => {
+    if (member.role !== lookup.role) return false;
+    if (lookup.clinicId && member.clinicId && member.clinicId !== lookup.clinicId) return false;
+    return (
+      member.id === lookup.id ||
+      Boolean(normalizedEmail && member.email?.trim().toLowerCase() === normalizedEmail)
+    );
+  });
 }
 
 export function getStaffEmailRoleClinicKey(

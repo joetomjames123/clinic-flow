@@ -21,6 +21,7 @@ import type {
   WorkspaceSnapshot,
   AuditEntry,
 } from "../workspace-data";
+import type { StaffRoleTarget } from "../staff-visibility";
 
 export interface RecordPage<T> {
   rows: T[];
@@ -91,11 +92,17 @@ export interface WorkspaceRepository {
   }): Promise<void>;
   deactivateStaff(userId: string, reason: string): Promise<void>;
   softDeleteStaff?(userId: string): Promise<void>;
+  softDeleteStaffRole?(target: StaffRoleTarget): Promise<void>;
   bulkSoftDeleteStaff?(userIds: string[]): Promise<void>;
+  bulkSoftDeleteStaffRoles?(targets: StaffRoleTarget[]): Promise<void>;
   restoreStaff?(userId: string): Promise<void>;
+  restoreStaffRole?(target: StaffRoleTarget): Promise<void>;
   bulkRestoreStaff?(userIds: string[]): Promise<void>;
+  bulkRestoreStaffRoles?(targets: StaffRoleTarget[]): Promise<void>;
   permanentlyDeleteStaff?(userId: string): Promise<void>;
+  permanentlyDeleteStaffRole?(target: StaffRoleTarget): Promise<void>;
   bulkPermanentlyDeleteStaff?(userIds: string[]): Promise<void>;
+  bulkPermanentlyDeleteStaffRoles?(targets: StaffRoleTarget[]): Promise<void>;
   createFacility(input: FacilityInput): Promise<Facility>;
   resendStaffInvitation?(member: StaffMember): Promise<{ setupUrl: string; emailSent?: boolean; emailId?: string; emailError?: string }>;
 }

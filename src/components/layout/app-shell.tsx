@@ -346,11 +346,26 @@ export function AppShell({ children }: { children: ReactNode }) {
     if (user && typeof window !== "undefined") {
       try {
         const supabase = getSupabaseBrowserClient();
-        Promise.all([
-          supabase
+        const fetchStaffRoles = async () => {
+          const primaryRes = await supabase
             .from("staff_roles")
-            .select("role_code, hospital_id, hospitals(name, active, configuration)")
-            .eq("user_id", user.userId),
+            .select("role_code, hospital_id, deleted_at, hospitals(name, active, configuration)")
+            .eq("user_id", user.userId)
+            .is("deleted_at", null);
+          if (
+            primaryRes.error &&
+            (primaryRes.error.code === "42703" || primaryRes.error.message?.includes("deleted_at"))
+          ) {
+            return supabase
+              .from("staff_roles")
+              .select("role_code, hospital_id, hospitals(name, active, configuration)")
+              .eq("user_id", user.userId);
+          }
+          return primaryRes;
+        };
+
+        Promise.all([
+          fetchStaffRoles(),
           supabase
             .from("platform_admins")
             .select("active")

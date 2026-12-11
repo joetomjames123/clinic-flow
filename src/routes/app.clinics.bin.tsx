@@ -13,8 +13,11 @@ import {
   type StaffMember,
   type Patient,
   type Bill,
+  getStaffMemberKey,
   getTrashRetentionStatus,
   isEligibleForPermanentDelete,
+  resolveSelectedStaffTargets,
+  toggleStaffSelectionKey,
 } from "@/lib/workspace-data";
 import { resolveClinicCode, formatClinicEntityId, formatPatientId, formatInvoiceId } from "@/lib/prescription-fields";
 import {
@@ -128,10 +131,13 @@ function TrashBinPage() {
 
     return binStaffMembers.filter(
       (m) =>
-        !userClinicIds.size ||
-        !m.clinicId ||
-        userClinicIds.has(m.clinicId) ||
-        (m.previousClinicId && userClinicIds.has(m.previousClinicId))
+        m.role !== "super_admin" &&
+        (
+          !userClinicIds.size ||
+          !m.clinicId ||
+          userClinicIds.has(m.clinicId) ||
+          (m.previousClinicId && userClinicIds.has(m.previousClinicId))
+        )
     );
   }, [binStaffMembers, isSuperAdmin, user?.clinicId, user?.clinic, clinics]);
 
@@ -274,8 +280,19 @@ function TrashBinPage() {
     if (!restoreUserTarget) return;
     setIsProcessing(true);
     try {
-      await restoreStaff(restoreUserTarget.id);
-      toast.success(`${restoreUserTarget.name} has been restored successfully`);
+      await restoreStaff(restoreUserTarget.id, {
+        role: restoreUserTarget.role,
+        clinicId: restoreUserTarget.clinicId ?? restoreUserTarget.previousClinicId,
+        previousClinicId: restoreUserTarget.previousClinicId,
+        email: restoreUserTarget.email,
+      });
+      const restoreKey = getStaffMemberKey(restoreUserTarget);
+      setSelectedUserIds((prev) => {
+        const next = new Set(prev);
+        next.delete(restoreKey);
+        return next;
+      });
+      toast.success(`${restoreUserTarget.name} (${roleLabels[restoreUserTarget.role] || restoreUserTarget.role}) has been restored successfully`);
       setRestoreUserTarget(null);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Failed to restore user");
@@ -288,13 +305,19 @@ function TrashBinPage() {
     if (!deleteUserTarget) return;
     setIsProcessing(true);
     try {
-      await permanentlyDeleteStaff(deleteUserTarget.id);
+      await permanentlyDeleteStaff(deleteUserTarget.id, {
+        role: deleteUserTarget.role,
+        clinicId: deleteUserTarget.clinicId ?? deleteUserTarget.previousClinicId,
+        previousClinicId: deleteUserTarget.previousClinicId,
+        email: deleteUserTarget.email,
+      });
+      const deletedKey = getStaffMemberKey(deleteUserTarget);
       setSelectedUserIds((prev) => {
         const next = new Set(prev);
-        next.delete(deleteUserTarget.id);
+        next.delete(deletedKey);
         return next;
       });
-      toast.success(`${deleteUserTarget.name} has been permanently deleted`);
+      toast.success(`${deleteUserTarget.name} (${roleLabels[deleteUserTarget.role] || deleteUserTarget.role}) has been permanently deleted`);
       setDeleteUserTarget(null);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Failed to permanently delete user");
@@ -304,35 +327,30 @@ function TrashBinPage() {
   };
 
   const allUsersSelected =
-    visibleStaffMembers.length > 0 && visibleStaffMembers.every((m) => selectedUserIds.has(m.id));
+    visibleStaffMembers.length > 0 && visibleStaffMembers.every((m) => selectedUserIds.has(getStaffMemberKey(m)));
   const someUsersSelected =
-    visibleStaffMembers.some((m) => selectedUserIds.has(m.id));
+    visibleStaffMembers.some((m) => selectedUserIds.has(getStaffMemberKey(m)));
 
   const toggleSelectAllUsers = () => {
     if (allUsersSelected) {
       setSelectedUserIds(new Set());
     } else {
-      setSelectedUserIds(new Set(visibleStaffMembers.map((m) => m.id)));
+      setSelectedUserIds(new Set(visibleStaffMembers.map((m) => getStaffMemberKey(m))));
     }
   };
 
-  const toggleSelectOneUser = (id: string) => {
-    const next = new Set(selectedUserIds);
-    if (next.has(id)) {
-      next.delete(id);
-    } else {
-      next.add(id);
-    }
-    setSelectedUserIds(next);
+  const toggleSelectOneUser = (memberKey: string) => {
+    setSelectedUserIds((prev) => toggleStaffSelectionKey(prev, memberKey));
   };
 
   const handleBulkRestoreUsers = async () => {
     if (selectedUserIds.size === 0) return;
     setIsProcessing(true);
     try {
-      const ids = Array.from(selectedUserIds);
-      await bulkRestoreStaff(ids);
-      toast.success(`Restored ${ids.length} user${ids.length === 1 ? "" : "s"} successfully`);
+      const targets = resolveSelectedStaffTargets(visibleStaffMembers, selectedUserIds);
+      if (targets.length === 0) return;
+      await bulkRestoreStaff(targets);
+      toast.success(`Restored ${targets.length} user role${targets.length === 1 ? "" : "s"} successfully`);
       setSelectedUserIds(new Set());
       setShowBulkRestoreUsersDialog(false);
     } catch (error) {
@@ -346,9 +364,10 @@ function TrashBinPage() {
     if (selectedUserIds.size === 0) return;
     setIsProcessing(true);
     try {
-      const ids = Array.from(selectedUserIds);
-      await bulkPermanentlyDeleteStaff(ids);
-      toast.success(`Permanently deleted ${ids.length} user${ids.length === 1 ? "" : "s"}`);
+      const targets = resolveSelectedStaffTargets(visibleStaffMembers, selectedUserIds);
+      if (targets.length === 0) return;
+      await bulkPermanentlyDeleteStaff(targets);
+      toast.success(`Permanently deleted ${targets.length} user role${targets.length === 1 ? "" : "s"}`);
       setSelectedUserIds(new Set());
       setShowBulkDeleteUsersDialog(false);
     } catch (error) {
@@ -822,7 +841,7 @@ function TrashBinPage() {
                   size="sm"
                   className="text-destructive hover:bg-destructive/10 hover:text-destructive border-destructive/30"
                   onClick={() => {
-                    setSelectedUserIds(new Set(visibleStaffMembers.map((m) => m.id)));
+                    setSelectedUserIds(new Set(visibleStaffMembers.map((m) => getStaffMemberKey(m))));
                     setShowBulkDeleteUsersDialog(true);
                   }}
                 >
@@ -906,6 +925,7 @@ function TrashBinPage() {
                     </TableRow>
                   ) : (
                     visibleStaffMembers.map((member) => {
+                      const memberKey = getStaffMemberKey(member);
                       const deletedFormatted = member.deletedAt
                         ? new Date(member.deletedAt).toLocaleDateString(undefined, {
                             year: "numeric",
@@ -916,13 +936,13 @@ function TrashBinPage() {
                       const retention = getTrashRetentionStatus(member.deletedAt);
 
                       return (
-                        <TableRow key={member.id}>
+                        <TableRow key={memberKey} className={selectedUserIds.has(memberKey) ? "bg-muted/40" : undefined}>
                           <TableCell className="w-12 text-center">
                             <input
                               type="checkbox"
                               aria-label={`Select ${member.name}`}
-                              checked={selectedUserIds.has(member.id)}
-                              onChange={() => toggleSelectOneUser(member.id)}
+                              checked={selectedUserIds.has(memberKey)}
+                              onChange={() => toggleSelectOneUser(memberKey)}
                               className="h-4 w-4 rounded border-gray-300 text-primary focus:ring-primary cursor-pointer accent-primary"
                             />
                           </TableCell>

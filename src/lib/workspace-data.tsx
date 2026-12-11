@@ -27,15 +27,25 @@ import { formatAuditAction } from "./prescription-fields";
 import {
   dedupeStaffMembers,
   doesSoftDeleteEntryMatchInvite,
+  doesStaffMemberMatchTarget,
+  findMatchingSoftDeleteEntry,
+  findMatchingStaffRoleMember,
   getStaffEmailRoleClinicKey,
   getStaffInvitedAtStorageKey,
   getStaffMemberKey,
   getStaffScopeClinicKey,
+  hasOtherActiveStaffRoles,
+  normalizePermDeletedStaffIds,
+  normalizeSoftDeletedStaffMap,
   resolveInviteTimeFromSources,
+  resolveSelectedStaffTargets,
   resolveSelectedStaffUserIds,
   shouldApplyEmailSoftDeleteFallback,
   toggleStaffSelectionKey,
+  toStaffRoleTarget,
   type SentInvitationCacheRecord,
+  type StaffActionScope,
+  type StaffRoleTarget,
 } from "./staff-visibility";
 
 export {
@@ -43,8 +53,11 @@ export {
   getStaffEmailRoleClinicKey,
   getStaffMemberKey,
   getStaffScopeClinicKey,
+  resolveSelectedStaffTargets,
   resolveSelectedStaffUserIds,
   toggleStaffSelectionKey,
+  type StaffActionScope,
+  type StaffRoleTarget,
 };
 import {
   deactivateClinicAccounts,
@@ -141,25 +154,17 @@ export function loadSoftDeletedStaffFromStorage(): Record<string, StoredSoftDele
     const raw = localStorage.getItem(STORAGE_KEY_SOFT_DELETED_STAFF);
     if (!raw) return {};
     const parsed: Record<string, StoredSoftDeletedStaff> = JSON.parse(raw);
-    const now = Date.now();
-    const purgedIds: string[] = [];
-    const valid: Record<string, StoredSoftDeletedStaff> = {};
-    for (const [id, item] of Object.entries(parsed)) {
-      const daysOld = (now - new Date(item.deletedAt).getTime()) / (1000 * 60 * 60 * 24);
-      // Automatically purged after 60 days in trash
-      if (daysOld >= 60) {
-        purgedIds.push(id);
-      } else {
-        valid[id] = item;
-      }
+    // Items in Trash are automatically purged after 60 days
+    const { normalized, changed, expiredKeys } = normalizeSoftDeletedStaffMap(parsed);
+    if (changed) {
+      saveSoftDeletedStaffToStorage(normalized);
     }
-    if (purgedIds.length > 0) {
-      saveSoftDeletedStaffToStorage(valid);
+    if (expiredKeys.length > 0) {
       const perm = new Set(loadPermDeletedStaffFromStorage());
-      purgedIds.forEach((id) => perm.add(id));
+      expiredKeys.forEach((id) => perm.add(id));
       savePermDeletedStaffToStorage(Array.from(perm));
     }
-    return valid;
+    return normalized;
   } catch {
     return {};
   }
@@ -178,7 +183,13 @@ export function loadPermDeletedStaffFromStorage(): string[] {
   if (typeof window === "undefined") return [];
   try {
     const raw = localStorage.getItem(STORAGE_KEY_PERM_DELETED_STAFF);
-    return raw ? JSON.parse(raw) : [];
+    if (!raw) return [];
+    const parsed: string[] = JSON.parse(raw);
+    const { normalized, changed } = normalizePermDeletedStaffIds(Array.isArray(parsed) ? parsed : []);
+    if (changed) {
+      savePermDeletedStaffToStorage(normalized);
+    }
+    return normalized;
   } catch {
     return [];
   }
@@ -636,8 +647,11 @@ export function clearStaleStaffDeletionForInvite(
   const storedSoft = loadSoftDeletedStaffFromStorage();
   let softChanged = false;
   for (const [key, entry] of Object.entries(storedSoft)) {
+    const scopedMatch = Boolean(
+      userId && role && key === getStaffMemberKey({ id: userId, role, clinicId: clinicId ?? null }),
+    );
     if (
-      (userId && key === userId) ||
+      scopedMatch ||
       doesSoftDeleteEntryMatchInvite(key, entry, normalizedEmail, role, clinicId)
     ) {
       delete storedSoft[key];
@@ -650,6 +664,10 @@ export function clearStaleStaffDeletionForInvite(
 
   const storedPerm = new Set(loadPermDeletedStaffFromStorage());
   let permChanged = false;
+  if (userId && role) {
+    const scopedPermKey = getStaffMemberKey({ id: userId, role, clinicId: clinicId ?? null });
+    if (storedPerm.delete(scopedPermKey)) permChanged = true;
+  }
   if (userId && storedPerm.delete(userId)) permChanged = true;
   if (normalizedEmail && storedPerm.delete(normalizedEmail)) permChanged = true;
   if (permChanged) {
@@ -681,12 +699,18 @@ export function saveInvitedAt(
   }
 }
 
-export function removeInvitedAt(userId: string, email?: string) {
+export function removeInvitedAt(userId: string, email?: string, clinicId?: string | null, role?: string) {
   if (typeof window === "undefined") return;
   try {
     const map = loadInvitedAtMap();
     delete map[userId];
-    if (email) delete map[email.toLowerCase()];
+    if (email) {
+      if (role) {
+        delete map[getStaffInvitedAtStorageKey(email, clinicId, role)];
+      } else {
+        delete map[email.toLowerCase()];
+      }
+    }
     localStorage.setItem(STORAGE_KEY_INVITED_AT, JSON.stringify(map));
   } catch {
     // ignore
@@ -911,13 +935,13 @@ type Command =
   | { type: "clinic.bulk_soft_deleted"; ids: string[]; actor: AuthUser }
   | { type: "clinic.bulk_restored"; ids: string[]; actor: AuthUser }
   | { type: "clinic.bulk_permanently_deleted"; ids: string[]; actor: AuthUser }
-  | { type: "staff.soft_deleted"; userId: string; actor: AuthUser }
-  | { type: "staff.restored"; userId: string; actor: AuthUser }
-  | { type: "staff.permanently_deleted"; userId: string; actor: AuthUser }
+  | { type: "staff.soft_deleted"; userId: string; scope?: StaffActionScope; actor: AuthUser }
+  | { type: "staff.restored"; userId: string; scope?: StaffActionScope; actor: AuthUser }
+  | { type: "staff.permanently_deleted"; userId: string; scope?: StaffActionScope; actor: AuthUser }
   | { type: "staff.invitation_resent"; userId: string; actor: AuthUser; invitedAt?: string }
-  | { type: "staff.bulk_soft_deleted"; userIds: string[]; actor: AuthUser }
-  | { type: "staff.bulk_restored"; userIds: string[]; actor: AuthUser }
-  | { type: "staff.bulk_permanently_deleted"; userIds: string[]; actor: AuthUser }
+  | { type: "staff.bulk_soft_deleted"; userIds: Array<string | StaffRoleTarget>; actor: AuthUser }
+  | { type: "staff.bulk_restored"; userIds: Array<string | StaffRoleTarget>; actor: AuthUser }
+  | { type: "staff.bulk_permanently_deleted"; userIds: Array<string | StaffRoleTarget>; actor: AuthUser }
   | { type: "patient.soft_deleted"; patientId: string; actor: AuthUser }
   | { type: "patient.restored"; patientId: string; actor: AuthUser }
   | { type: "patient.permanently_deleted"; patientId: string; actor: AuthUser }
@@ -978,6 +1002,329 @@ function emptySnapshot(): WorkspaceSnapshot {
   };
 }
 
+function resolveStaffMemberForTarget(
+  state: WorkspaceSnapshot,
+  target: StaffRoleTarget,
+): StaffMember | undefined {
+  const fromStaff = state.staffMembers.find((m) => doesStaffMemberMatchTarget(m, target));
+  if (fromStaff) return fromStaff;
+
+  if (!target.role || target.role === "doctor") {
+    const doc = state.doctors.find((d) =>
+      doesStaffMemberMatchTarget(
+        { id: d.id, role: "doctor", clinicId: d.clinicId, email: d.email },
+        { ...target, role: target.role ?? "doctor" },
+      ),
+    );
+    if (doc) {
+      return {
+        id: doc.id,
+        clinicId: doc.clinicId,
+        name: doc.name,
+        email: doc.email,
+        phone: doc.phone,
+        role: "doctor",
+        status: (doc.status as StaffMember["status"]) || "Inactive",
+        specialty: doc.specialty,
+      };
+    }
+  }
+
+  if (!target.role || target.role === "receptionist") {
+    const rec = state.receptionists.find((r) =>
+      doesStaffMemberMatchTarget(
+        { id: r.id, role: "receptionist", clinicId: r.clinicId, email: r.email },
+        { ...target, role: target.role ?? "receptionist" },
+      ),
+    );
+    if (rec) {
+      return {
+        id: rec.id,
+        clinicId: rec.clinicId,
+        name: rec.name,
+        email: rec.email,
+        phone: rec.phone,
+        role: "receptionist",
+        status: (rec.status as StaffMember["status"]) || "Inactive",
+        shift: rec.shift,
+      };
+    }
+  }
+
+  return undefined;
+}
+
+function resolveStaffTargets(
+  state: WorkspaceSnapshot,
+  inputs: Array<string | StaffRoleTarget>,
+): { targets: StaffRoleTarget[]; members: StaffMember[] } {
+  const members: StaffMember[] = [];
+  const targets: StaffRoleTarget[] = [];
+
+  for (const input of inputs) {
+    const base = toStaffRoleTarget(input);
+    const matched = resolveStaffMemberForTarget(state, base);
+    if (matched) {
+      members.push(matched);
+      targets.push({
+        userId: matched.id || base.userId,
+        role: matched.role || base.role,
+        clinicId: matched.clinicId ?? base.clinicId,
+        previousClinicId: matched.previousClinicId ?? base.previousClinicId,
+        email: matched.email || base.email,
+      });
+    } else {
+      targets.push(base);
+    }
+  }
+
+  return { targets, members };
+}
+
+function applyStaffSoftDelete(
+  state: WorkspaceSnapshot,
+  rawTargets: Array<string | StaffRoleTarget>,
+  actor: AuthUser,
+  auditMessage: string,
+): WorkspaceSnapshot {
+  const { targets, members } = resolveStaffTargets(state, rawTargets);
+  const emailsToCheck = new Set(
+    targets.map((t) => t.email?.trim().toLowerCase()).filter((email): email is string => Boolean(email)),
+  );
+  emailsToCheck.forEach((email) => {
+    if (!hasOtherActiveStaffRoles(state.staffMembers, email, targets)) {
+      deactivateUserAccount(email);
+    }
+  });
+
+  const now = new Date().toISOString();
+  const clinicMap = new Map(state.clinics.map((c) => [c.id, c.name]));
+  const storedSoft = loadSoftDeletedStaffFromStorage();
+
+  const updatedStateStaff = state.staffMembers.map((m) => {
+    if (!targets.some((t) => doesStaffMemberMatchTarget(m, t))) return m;
+    const prevClinicId = m.clinicId || m.previousClinicId || null;
+    const prevClinicName =
+      (prevClinicId ? clinicMap.get(prevClinicId) : null) || m.previousClinicName || null;
+    const updatedMember: StaffMember = {
+      ...m,
+      status: "Inactive",
+      deletedAt: now,
+      deletedBy: actor.name,
+      previousClinicId: prevClinicId,
+      previousClinicName: prevClinicName,
+    };
+    storedSoft[getStaffMemberKey(updatedMember)] = {
+      deletedAt: now,
+      deletedBy: actor.name,
+      previousClinicId: prevClinicId,
+      previousClinicName: prevClinicName,
+      member: updatedMember,
+    };
+    return updatedMember;
+  });
+
+  const existingKeys = new Set(updatedStateStaff.map((m) => getStaffMemberKey(m)));
+  for (const fallbackMember of members) {
+    const prevClinicId = fallbackMember.clinicId || fallbackMember.previousClinicId || null;
+    const prevClinicName =
+      (prevClinicId ? clinicMap.get(prevClinicId) : null) || fallbackMember.previousClinicName || null;
+    const updatedMember: StaffMember = {
+      ...fallbackMember,
+      status: "Inactive",
+      deletedAt: now,
+      deletedBy: actor.name,
+      previousClinicId: prevClinicId,
+      previousClinicName: prevClinicName,
+    };
+    const key = getStaffMemberKey(updatedMember);
+    storedSoft[key] = {
+      deletedAt: now,
+      deletedBy: actor.name,
+      previousClinicId: prevClinicId,
+      previousClinicName: prevClinicName,
+      member: updatedMember,
+    };
+    if (!existingKeys.has(key)) {
+      updatedStateStaff.push(updatedMember);
+      existingKeys.add(key);
+    }
+  }
+
+  saveSoftDeletedStaffToStorage(storedSoft);
+
+  return appendAudit(
+    {
+      ...state,
+      staffMembers: updatedStateStaff,
+      doctors: state.doctors.map((d) =>
+        targets.some(
+          (t) =>
+            (!t.role || t.role === "doctor") &&
+            doesStaffMemberMatchTarget({ id: d.id, role: "doctor", clinicId: d.clinicId, email: d.email }, t),
+        )
+          ? { ...d, status: "Inactive" }
+          : d,
+      ),
+      receptionists: state.receptionists.map((r) =>
+        targets.some(
+          (t) =>
+            (!t.role || t.role === "receptionist") &&
+            doesStaffMemberMatchTarget({ id: r.id, role: "receptionist", clinicId: r.clinicId, email: r.email }, t),
+        )
+          ? { ...r, status: "Inactive" }
+          : r,
+      ),
+    },
+    actor,
+    auditMessage,
+  );
+}
+
+function applyStaffRestore(
+  state: WorkspaceSnapshot,
+  rawTargets: Array<string | StaffRoleTarget>,
+  actor: AuthUser,
+  auditMessage: string,
+): WorkspaceSnapshot {
+  const { targets } = resolveStaffTargets(state, rawTargets);
+  targets.forEach((t) => {
+    if (t.email) reactivateUserAccount(t.email);
+  });
+
+  const storedSoft = loadSoftDeletedStaffFromStorage();
+  for (const [key, entry] of Object.entries(storedSoft)) {
+    const entryMatches = entry.member
+      ? targets.some((t) => doesStaffMemberMatchTarget(entry.member!, t))
+      : targets.some((t) => key === t.userId);
+    const keyMatches = targets.some((t) =>
+      t.role
+        ? key === getStaffMemberKey({ id: t.userId, role: t.role, clinicId: t.clinicId ?? null, previousClinicId: t.previousClinicId })
+        : key === t.userId,
+    );
+    if (entryMatches || keyMatches) {
+      delete storedSoft[key];
+    }
+  }
+  saveSoftDeletedStaffToStorage(storedSoft);
+
+  return appendAudit(
+    {
+      ...state,
+      staffMembers: state.staffMembers.map((m) =>
+        targets.some((t) => doesStaffMemberMatchTarget(m, t))
+          ? {
+              ...m,
+              status: m.tempPassword ? "Invited" : "Active",
+              deletedAt: undefined,
+              deletedBy: undefined,
+            }
+          : m,
+      ),
+      doctors: state.doctors.map((d) =>
+        targets.some(
+          (t) =>
+            (!t.role || t.role === "doctor") &&
+            doesStaffMemberMatchTarget({ id: d.id, role: "doctor", clinicId: d.clinicId, email: d.email }, t),
+        )
+          ? { ...d, status: "Active" }
+          : d,
+      ),
+      receptionists: state.receptionists.map((r) =>
+        targets.some(
+          (t) =>
+            (!t.role || t.role === "receptionist") &&
+            doesStaffMemberMatchTarget({ id: r.id, role: "receptionist", clinicId: r.clinicId, email: r.email }, t),
+        )
+          ? { ...r, status: "Active" }
+          : r,
+      ),
+    },
+    actor,
+    auditMessage,
+  );
+}
+
+function applyStaffPermanentDelete(
+  state: WorkspaceSnapshot,
+  rawTargets: Array<string | StaffRoleTarget>,
+  actor: AuthUser,
+  auditMessage: string,
+): WorkspaceSnapshot {
+  const { targets, members } = resolveStaffTargets(state, rawTargets);
+  const emailsToCheck = new Set(
+    targets.map((t) => t.email?.trim().toLowerCase()).filter((email): email is string => Boolean(email)),
+  );
+  emailsToCheck.forEach((email) => {
+    if (!hasOtherActiveStaffRoles(state.staffMembers, email, targets)) {
+      deleteUserAccount(email);
+    }
+  });
+
+  const storedSoft = loadSoftDeletedStaffFromStorage();
+  const storedPerm = new Set(loadPermDeletedStaffFromStorage());
+
+  for (const [key, entry] of Object.entries(storedSoft)) {
+    const entryMatches = entry.member
+      ? targets.some((t) => doesStaffMemberMatchTarget(entry.member!, t))
+      : targets.some((t) => key === t.userId);
+    const keyMatches = targets.some((t) =>
+      t.role
+        ? key === getStaffMemberKey({ id: t.userId, role: t.role, clinicId: t.clinicId ?? null, previousClinicId: t.previousClinicId })
+        : key === t.userId,
+    );
+    if (entryMatches || keyMatches) {
+      delete storedSoft[key];
+    }
+  }
+  saveSoftDeletedStaffToStorage(storedSoft);
+
+  state.staffMembers.forEach((m) => {
+    if (targets.some((t) => doesStaffMemberMatchTarget(m, t))) {
+      storedPerm.add(getStaffMemberKey(m));
+    }
+  });
+  members.forEach((m) => storedPerm.add(getStaffMemberKey(m)));
+  targets.forEach((t) => {
+    if (t.role) {
+      storedPerm.add(
+        getStaffMemberKey({
+          id: t.userId,
+          role: t.role,
+          clinicId: t.clinicId ?? null,
+          previousClinicId: t.previousClinicId,
+        }),
+      );
+    }
+  });
+  savePermDeletedStaffToStorage(Array.from(storedPerm));
+
+  return appendAudit(
+    {
+      ...state,
+      staffMembers: state.staffMembers.filter((m) => !targets.some((t) => doesStaffMemberMatchTarget(m, t))),
+      doctors: state.doctors.filter(
+        (d) =>
+          !targets.some(
+            (t) =>
+              (!t.role || t.role === "doctor") &&
+              doesStaffMemberMatchTarget({ id: d.id, role: "doctor", clinicId: d.clinicId, email: d.email }, t),
+          ),
+      ),
+      receptionists: state.receptionists.filter(
+        (r) =>
+          !targets.some(
+            (t) =>
+              (!t.role || t.role === "receptionist") &&
+              doesStaffMemberMatchTarget({ id: r.id, role: "receptionist", clinicId: r.clinicId, email: r.email }, t),
+          ),
+      ),
+    },
+    actor,
+    auditMessage,
+  );
+}
+
 function appendAudit(state: WorkspaceSnapshot, actor: AuthUser, action: string): WorkspaceSnapshot {
   const now = new Date();
   const formattedAction = formatAuditAction(action, actor.clinicId);
@@ -1031,15 +1378,16 @@ function reducer(state: WorkspaceSnapshot, command: Command): WorkspaceSnapshot 
         .filter((m) => {
           const memberWithInv = resolveMemberWithInviteTime(m);
           const evalResult = evaluateStaffInviteStatus(memberWithInv);
+          const scopedKey = getStaffMemberKey(memberWithInv);
           if (evalResult.shouldAutoDelete) {
-            storedPermStaff.add(m.id);
+            storedPermStaff.add(scopedKey);
             savePermDeletedStaffToStorage(Array.from(storedPermStaff));
-            removeInvitedAt(m.id, m.email);
+            removeInvitedAt(m.id, m.email, m.clinicId, m.role);
             return false;
           }
-          if (storedPermStaff.has(m.id)) {
+          if (storedPermStaff.has(scopedKey)) {
             if (m.status === "Active" || (m.status === "Invited" && !evalResult.isExpired)) {
-              storedPermStaff.delete(m.id);
+              storedPermStaff.delete(scopedKey);
               savePermDeletedStaffToStorage(Array.from(storedPermStaff));
               return true;
             }
@@ -1055,14 +1403,17 @@ function reducer(state: WorkspaceSnapshot, command: Command): WorkspaceSnapshot 
             : memberWithInv;
 
           // Check if associated clinic is soft-deleted
-          const isClinicDeleted = Boolean(currentMember.clinicId && deletedClinicIds.has(currentMember.clinicId));
-          const clinicDeletedAt = currentMember.clinicId ? softDeletedMap.get(currentMember.clinicId) || updatedClinics.find((c) => c.id === currentMember.clinicId)?.deletedAt : undefined;
+          const isClinicDeleted = Boolean(
+            currentMember.role !== "super_admin" &&
+            currentMember.clinicId &&
+            deletedClinicIds.has(currentMember.clinicId),
+          );
+          const clinicDeletedAt = currentMember.clinicId
+            ? softDeletedMap.get(currentMember.clinicId) || updatedClinics.find((c) => c.id === currentMember.clinicId)?.deletedAt
+            : undefined;
 
-          // Check if user was directly soft-deleted
-          const emailSoftInfo = currentMember.email ? storedSoftStaff[currentMember.email.toLowerCase()] : undefined;
-          const softStaffInfo =
-            storedSoftStaff[currentMember.id] ||
-            (shouldApplyEmailSoftDeleteFallback(currentMember, emailSoftInfo) ? emailSoftInfo : undefined);
+          // Check if this specific (user, role, clinic) assignment was soft-deleted
+          const softStaffInfo = findMatchingSoftDeleteEntry(storedSoftStaff, currentMember);
 
           if (isClinicDeleted) {
             return {
@@ -1094,11 +1445,6 @@ function reducer(state: WorkspaceSnapshot, command: Command): WorkspaceSnapshot 
       const staffMemberEmailRoles = new Set(updatedStaffMembers.map((m) => getStaffEmailRoleClinicKey(m)));
 
       (command.value.receptionists || []).forEach((r) => {
-        const isSoft = storedSoftStaff[r.id] || (r.email ? storedSoftStaff[r.email.toLowerCase()] : undefined);
-        const isPerm = storedPermStaff.has(r.id) || (r.email ? storedPermStaff.has(r.email.toLowerCase()) : false);
-        if (r.status === "Inactive" || isSoft || isPerm) return;
-        const matchingStaff = updatedStaffMembers.find((m) => m.id === r.id || (r.email && m.email && m.email.toLowerCase() === r.email.toLowerCase() && m.clinicId === r.clinicId));
-        if (matchingStaff && (matchingStaff.deletedAt || matchingStaff.status === "Inactive")) return;
         const recStaff: StaffMember = {
           id: r.id,
           clinicId: r.clinicId,
@@ -1109,6 +1455,16 @@ function reducer(state: WorkspaceSnapshot, command: Command): WorkspaceSnapshot 
           status: (r.status as StaffMember["status"]) || "Invited",
           shift: r.shift,
         };
+        const isSoft = findMatchingSoftDeleteEntry(storedSoftStaff, recStaff);
+        const isPerm = storedPermStaff.has(getStaffMemberKey(recStaff));
+        if (r.status === "Inactive" || isSoft || isPerm) return;
+        const matchingStaff = findMatchingStaffRoleMember(updatedStaffMembers, {
+          id: r.id,
+          role: "receptionist",
+          clinicId: r.clinicId,
+          email: r.email,
+        });
+        if (matchingStaff && (matchingStaff.deletedAt || matchingStaff.status === "Inactive")) return;
         const key = getStaffMemberKey(recStaff);
         const emailRole = getStaffEmailRoleClinicKey(recStaff);
         if (!staffMemberKeys.has(key) && (!emailRole || !staffMemberEmailRoles.has(emailRole))) {
@@ -1124,11 +1480,6 @@ function reducer(state: WorkspaceSnapshot, command: Command): WorkspaceSnapshot 
 
       // Ensure all doctors are represented in updatedStaffMembers
       (command.value.doctors || []).forEach((d) => {
-        const isSoft = storedSoftStaff[d.id] || (d.email ? storedSoftStaff[d.email.toLowerCase()] : undefined);
-        const isPerm = storedPermStaff.has(d.id) || (d.email ? storedPermStaff.has(d.email.toLowerCase()) : false);
-        if (d.status === "Inactive" || isSoft || isPerm) return;
-        const matchingStaff = updatedStaffMembers.find((m) => m.id === d.id || (d.email && m.email && m.email.toLowerCase() === d.email.toLowerCase() && m.clinicId === d.clinicId));
-        if (matchingStaff && (matchingStaff.deletedAt || matchingStaff.status === "Inactive")) return;
         const docStaff: StaffMember = {
           id: d.id,
           clinicId: d.clinicId,
@@ -1139,6 +1490,16 @@ function reducer(state: WorkspaceSnapshot, command: Command): WorkspaceSnapshot 
           status: (d.status as StaffMember["status"]) || "Invited",
           specialty: d.specialty,
         };
+        const isSoft = findMatchingSoftDeleteEntry(storedSoftStaff, docStaff);
+        const isPerm = storedPermStaff.has(getStaffMemberKey(docStaff));
+        if (d.status === "Inactive" || isSoft || isPerm) return;
+        const matchingStaff = findMatchingStaffRoleMember(updatedStaffMembers, {
+          id: d.id,
+          role: "doctor",
+          clinicId: d.clinicId,
+          email: d.email,
+        });
+        if (matchingStaff && (matchingStaff.deletedAt || matchingStaff.status === "Inactive")) return;
         const key = getStaffMemberKey(docStaff);
         const emailRole = getStaffEmailRoleClinicKey(docStaff);
         if (!staffMemberKeys.has(key) && (!emailRole || !staffMemberEmailRoles.has(emailRole))) {
@@ -1152,42 +1513,32 @@ function reducer(state: WorkspaceSnapshot, command: Command): WorkspaceSnapshot 
         }
       });
 
-      // Ensure any soft-deleted staff members from storage are preserved in updatedStaffMembers
-      const existingStaffIds = new Set(updatedStaffMembers.map((m) => m.id));
-      const existingStaffEmails = new Set(updatedStaffMembers.map((m) => m.email ? m.email.toLowerCase() : ""));
-      for (const [id, soft] of Object.entries(storedSoftStaff)) {
-        if (!existingStaffIds.has(id) && !storedPermStaff.has(id)) {
-          if (soft.member) {
-            const memberEmail = soft.member.email ? soft.member.email.toLowerCase() : "";
-            if (memberEmail && existingStaffEmails.has(memberEmail)) {
-              // If an active copy exists with the same email, mark it inactive
-              const existingIdx = updatedStaffMembers.findIndex(
-                (m) => m.email && m.email.toLowerCase() === memberEmail
-              );
-              if (existingIdx !== -1) {
-                updatedStaffMembers[existingIdx] = {
-                  ...updatedStaffMembers[existingIdx],
-                  status: "Inactive",
-                  deletedAt: soft.member.deletedAt || soft.deletedAt,
-                  deletedBy: soft.member.deletedBy || soft.deletedBy || "Super Admin",
-                  previousClinicId: soft.member.previousClinicId || soft.previousClinicId || soft.member.clinicId || updatedStaffMembers[existingIdx].clinicId,
-                  previousClinicName: soft.member.previousClinicName || soft.previousClinicName || (soft.member.clinicId ? clinicNameMap.get(soft.member.clinicId) : null),
-                };
-              }
-              continue;
-            }
-            updatedStaffMembers.push({
-              ...soft.member,
-              status: "Inactive",
-              deletedAt: soft.member.deletedAt || soft.deletedAt,
-              deletedBy: soft.member.deletedBy || soft.deletedBy || "Super Admin",
-              previousClinicId: soft.member.previousClinicId || soft.previousClinicId || soft.member.clinicId,
-              previousClinicName: soft.member.previousClinicName || soft.previousClinicName || (soft.member.clinicId ? clinicNameMap.get(soft.member.clinicId) : null),
-            });
-            existingStaffIds.add(id);
-            if (memberEmail) existingStaffEmails.add(memberEmail);
-          }
+      // Ensure any soft-deleted role entries from storage are preserved in updatedStaffMembers
+      // without touching active sibling roles for the same user ID or email.
+      for (const [key, soft] of Object.entries(storedSoftStaff)) {
+        if (!soft.member || storedPermStaff.has(key)) continue;
+        const memberKey = getStaffMemberKey(soft.member);
+        const emailRoleKey = getStaffEmailRoleClinicKey(soft.member);
+        if (
+          storedPermStaff.has(memberKey) ||
+          staffMemberKeys.has(memberKey) ||
+          (emailRoleKey && staffMemberEmailRoles.has(emailRoleKey))
+        ) {
+          continue;
         }
+        updatedStaffMembers.push({
+          ...soft.member,
+          status: "Inactive",
+          deletedAt: soft.member.deletedAt || soft.deletedAt,
+          deletedBy: soft.member.deletedBy || soft.deletedBy || "Super Admin",
+          previousClinicId: soft.member.previousClinicId || soft.previousClinicId || soft.member.clinicId,
+          previousClinicName:
+            soft.member.previousClinicName ||
+            soft.previousClinicName ||
+            (soft.member.clinicId ? clinicNameMap.get(soft.member.clinicId) : null),
+        });
+        staffMemberKeys.add(memberKey);
+        if (emailRoleKey) staffMemberEmailRoles.add(emailRoleKey);
       }
 
       const storedSoftPatients = loadSoftDeletedPatientsFromStorage();
@@ -1676,12 +2027,20 @@ function reducer(state: WorkspaceSnapshot, command: Command): WorkspaceSnapshot 
       const clinicObj = state.clinics.find((c) => c.id === command.id);
       const storedSoft = loadSoftDeletedStaffFromStorage();
       state.staffMembers.forEach((m) => {
-        if (m.clinicId === command.id) {
-          storedSoft[m.id] = {
+        if (m.role !== "super_admin" && m.clinicId === command.id) {
+          storedSoft[getStaffMemberKey(m)] = {
             deletedAt: now,
             deletedBy: command.actor.name,
             previousClinicId: m.clinicId,
             previousClinicName: clinicObj?.name || "Clinic",
+            member: {
+              ...m,
+              status: "Inactive",
+              deletedAt: now,
+              deletedBy: command.actor.name,
+              previousClinicId: m.clinicId,
+              previousClinicName: clinicObj?.name || "Clinic",
+            },
           };
         }
       });
@@ -1695,7 +2054,7 @@ function reducer(state: WorkspaceSnapshot, command: Command): WorkspaceSnapshot 
               : c
           ),
           staffMembers: state.staffMembers.map((m) =>
-            m.clinicId === command.id
+            m.role !== "super_admin" && m.clinicId === command.id
               ? {
                   ...m,
                   status: "Inactive",
@@ -1721,7 +2080,8 @@ function reducer(state: WorkspaceSnapshot, command: Command): WorkspaceSnapshot 
       reactivateClinicAccounts(command.id);
       const storedSoft = loadSoftDeletedStaffFromStorage();
       state.staffMembers.forEach((m) => {
-        if (m.clinicId === command.id || m.previousClinicId === command.id) {
+        if (m.role !== "super_admin" && (m.clinicId === command.id || m.previousClinicId === command.id)) {
+          delete storedSoft[getStaffMemberKey(m)];
           delete storedSoft[m.id];
         }
       });
@@ -1735,7 +2095,7 @@ function reducer(state: WorkspaceSnapshot, command: Command): WorkspaceSnapshot 
               : c
           ),
           staffMembers: state.staffMembers.map((m) =>
-            m.clinicId === command.id || m.previousClinicId === command.id
+            m.role !== "super_admin" && (m.clinicId === command.id || m.previousClinicId === command.id)
               ? {
                   ...m,
                   status: m.tempPassword ? "Invited" : "Active",
@@ -1763,9 +2123,10 @@ function reducer(state: WorkspaceSnapshot, command: Command): WorkspaceSnapshot 
       const storedSoft = loadSoftDeletedStaffFromStorage();
       const storedPerm = new Set(loadPermDeletedStaffFromStorage());
       state.staffMembers.forEach((m) => {
-        if (m.clinicId === command.id || m.previousClinicId === command.id) {
+        if (m.role !== "super_admin" && (m.clinicId === command.id || m.previousClinicId === command.id)) {
+          delete storedSoft[getStaffMemberKey(m)];
           delete storedSoft[m.id];
-          storedPerm.add(m.id);
+          storedPerm.add(getStaffMemberKey(m));
         }
       });
       saveSoftDeletedStaffToStorage(storedSoft);
@@ -1776,7 +2137,7 @@ function reducer(state: WorkspaceSnapshot, command: Command): WorkspaceSnapshot 
           ...state,
           clinics: state.clinics.filter((c) => c.id !== command.id),
           staffMembers: state.staffMembers.filter(
-            (m) => m.clinicId !== command.id && m.previousClinicId !== command.id,
+            (m) => m.role === "super_admin" || (m.clinicId !== command.id && m.previousClinicId !== command.id),
           ),
           doctors: state.doctors.filter((d) => d.clinicId !== command.id),
           receptionists: state.receptionists.filter((r) => r.clinicId !== command.id),
@@ -1836,12 +2197,21 @@ function reducer(state: WorkspaceSnapshot, command: Command): WorkspaceSnapshot 
 
       const storedSoft = loadSoftDeletedStaffFromStorage();
       state.staffMembers.forEach((m) => {
-        if (m.clinicId && idSet.has(m.clinicId)) {
-          storedSoft[m.id] = {
+        if (m.role !== "super_admin" && m.clinicId && idSet.has(m.clinicId)) {
+          const prevClinicName = clinicMap.get(m.clinicId) || "Clinic";
+          storedSoft[getStaffMemberKey(m)] = {
             deletedAt: now,
             deletedBy: command.actor.name,
             previousClinicId: m.clinicId,
-            previousClinicName: clinicMap.get(m.clinicId) || "Clinic",
+            previousClinicName: prevClinicName,
+            member: {
+              ...m,
+              status: "Inactive",
+              deletedAt: now,
+              deletedBy: command.actor.name,
+              previousClinicId: m.clinicId,
+              previousClinicName: prevClinicName,
+            },
           };
         }
       });
@@ -1856,7 +2226,7 @@ function reducer(state: WorkspaceSnapshot, command: Command): WorkspaceSnapshot 
               : c
           ),
           staffMembers: state.staffMembers.map((m) =>
-            m.clinicId && idSet.has(m.clinicId)
+            m.role !== "super_admin" && m.clinicId && idSet.has(m.clinicId)
               ? {
                   ...m,
                   status: "Inactive",
@@ -1884,7 +2254,8 @@ function reducer(state: WorkspaceSnapshot, command: Command): WorkspaceSnapshot 
 
       const storedSoft = loadSoftDeletedStaffFromStorage();
       state.staffMembers.forEach((m) => {
-        if ((m.clinicId && idSet.has(m.clinicId)) || (m.previousClinicId && idSet.has(m.previousClinicId))) {
+        if (m.role !== "super_admin" && ((m.clinicId && idSet.has(m.clinicId)) || (m.previousClinicId && idSet.has(m.previousClinicId)))) {
+          delete storedSoft[getStaffMemberKey(m)];
           delete storedSoft[m.id];
         }
       });
@@ -1899,7 +2270,7 @@ function reducer(state: WorkspaceSnapshot, command: Command): WorkspaceSnapshot 
               : c
           ),
           staffMembers: state.staffMembers.map((m) =>
-            (m.clinicId && idSet.has(m.clinicId)) || (m.previousClinicId && idSet.has(m.previousClinicId))
+            m.role !== "super_admin" && ((m.clinicId && idSet.has(m.clinicId)) || (m.previousClinicId && idSet.has(m.previousClinicId)))
               ? {
                   ...m,
                   status: m.tempPassword ? "Invited" : "Active",
@@ -1928,9 +2299,10 @@ function reducer(state: WorkspaceSnapshot, command: Command): WorkspaceSnapshot 
       const storedSoft = loadSoftDeletedStaffFromStorage();
       const storedPerm = new Set(loadPermDeletedStaffFromStorage());
       state.staffMembers.forEach((m) => {
-        if ((m.clinicId && idSet.has(m.clinicId)) || (m.previousClinicId && idSet.has(m.previousClinicId))) {
+        if (m.role !== "super_admin" && ((m.clinicId && idSet.has(m.clinicId)) || (m.previousClinicId && idSet.has(m.previousClinicId)))) {
+          delete storedSoft[getStaffMemberKey(m)];
           delete storedSoft[m.id];
-          storedPerm.add(m.id);
+          storedPerm.add(getStaffMemberKey(m));
         }
       });
       saveSoftDeletedStaffToStorage(storedSoft);
@@ -1941,7 +2313,7 @@ function reducer(state: WorkspaceSnapshot, command: Command): WorkspaceSnapshot 
           ...state,
           clinics: state.clinics.filter((c) => !idSet.has(c.id)),
           staffMembers: state.staffMembers.filter(
-            (m) => (!m.clinicId || !idSet.has(m.clinicId)) && (!m.previousClinicId || !idSet.has(m.previousClinicId)),
+            (m) => m.role === "super_admin" || ((!m.clinicId || !idSet.has(m.clinicId)) && (!m.previousClinicId || !idSet.has(m.previousClinicId))),
           ),
           doctors: state.doctors.filter((d) => !idSet.has(d.clinicId)),
           receptionists: state.receptionists.filter((r) => !idSet.has(r.clinicId)),
@@ -1958,167 +2330,27 @@ function reducer(state: WorkspaceSnapshot, command: Command): WorkspaceSnapshot 
       );
     }
     case "staff.soft_deleted": {
-      let member = state.staffMembers.find((m) => m.id === command.userId);
-      if (!member) {
-        const doc = state.doctors.find((d) => d.id === command.userId);
-        if (doc) {
-          member = {
-            id: doc.id,
-            clinicId: doc.clinicId,
-            name: doc.name,
-            email: doc.email,
-            phone: doc.phone,
-            role: "doctor",
-            status: "Inactive",
-            specialty: doc.specialty,
-          };
-        } else {
-          const rec = state.receptionists.find((r) => r.id === command.userId);
-          if (rec) {
-            member = {
-              id: rec.id,
-              clinicId: rec.clinicId,
-              name: rec.name,
-              email: rec.email,
-              phone: rec.phone,
-              role: "receptionist",
-              status: "Inactive",
-              shift: rec.shift,
-            };
-          }
-        }
-      }
-      if (member?.email) deactivateUserAccount(member.email);
-      const now = new Date().toISOString();
-      const clinic = member?.clinicId ? state.clinics.find((c) => c.id === member.clinicId) : null;
-      const prevClinicName = clinic?.name || member?.previousClinicName || null;
-
-      const storedSoft = loadSoftDeletedStaffFromStorage();
-      const updatedMember: StaffMember | undefined = member
-        ? {
-            ...member,
-            status: "Inactive",
-            deletedAt: now,
-            deletedBy: command.actor.name,
-            previousClinicId: member.clinicId || member.previousClinicId || null,
-            previousClinicName: prevClinicName,
-          }
-        : undefined;
-
-      const softRecord = {
-        deletedAt: now,
-        deletedBy: command.actor.name,
-        previousClinicId: member?.clinicId || member?.previousClinicId || null,
-        previousClinicName: prevClinicName,
-        member: updatedMember,
-      };
-      storedSoft[command.userId] = softRecord;
-      if (member?.id && member.id !== command.userId) {
-        storedSoft[member.id] = softRecord;
-      }
-      if (member?.email) {
-        storedSoft[member.email.toLowerCase()] = softRecord;
-      }
-      saveSoftDeletedStaffToStorage(storedSoft);
-
-      const hasMember = state.staffMembers.some((m) => m.id === command.userId || (member?.email && m.email && m.email.toLowerCase() === member.email.toLowerCase()));
-      const nextStaffMembers = hasMember
-        ? state.staffMembers.map((m) =>
-            m.id === command.userId || (member?.email && m.email && m.email.toLowerCase() === member.email.toLowerCase())
-              ? {
-                  ...m,
-                  status: "Inactive",
-                  deletedAt: now,
-                  deletedBy: command.actor.name,
-                  previousClinicId: m.clinicId || m.previousClinicId || member?.clinicId || member?.previousClinicId || null,
-                  previousClinicName: prevClinicName,
-                }
-              : m
-          )
-        : (updatedMember ? [...state.staffMembers, updatedMember] : state.staffMembers);
-
-      return appendAudit(
-        {
-          ...state,
-          staffMembers: nextStaffMembers,
-          doctors: state.doctors.map((d) =>
-            d.id === command.userId || (member?.email && d.email && d.email.toLowerCase() === member.email.toLowerCase())
-              ? { ...d, status: "Inactive" }
-              : d
-          ),
-          receptionists: state.receptionists.map((r) =>
-            r.id === command.userId || (member?.email && r.email && r.email.toLowerCase() === member.email.toLowerCase())
-              ? { ...r, status: "Inactive" }
-              : r
-          ),
-        },
+      return applyStaffSoftDelete(
+        state,
+        [toStaffRoleTarget(command.userId, command.scope)],
         command.actor,
-        `Soft deleted staff user ${command.userId}`,
+        `Soft deleted staff user ${command.userId}${command.scope?.role ? ` (${command.scope.role})` : ""}`,
       );
     }
     case "staff.restored": {
-      const member = state.staffMembers.find((m) => m.id === command.userId)
-        || state.doctors.find((d) => d.id === command.userId)
-        || state.receptionists.find((r) => r.id === command.userId);
-      if (member?.email) reactivateUserAccount(member.email);
-
-      const storedSoft = loadSoftDeletedStaffFromStorage();
-      delete storedSoft[command.userId];
-      if (member?.id) delete storedSoft[member.id];
-      if (member?.email) delete storedSoft[member.email.toLowerCase()];
-      saveSoftDeletedStaffToStorage(storedSoft);
-
-      return appendAudit(
-        {
-          ...state,
-          staffMembers: state.staffMembers.map((m) =>
-            m.id === command.userId || (member?.email && m.email && m.email.toLowerCase() === member.email.toLowerCase())
-              ? {
-                  ...m,
-                  status: m.tempPassword ? "Invited" : "Active",
-                  deletedAt: undefined,
-                  deletedBy: undefined,
-                }
-              : m
-          ),
-          doctors: state.doctors.map((d) =>
-            d.id === command.userId || (member?.email && d.email && d.email.toLowerCase() === member.email.toLowerCase()) ? { ...d, status: "Active" } : d
-          ),
-          receptionists: state.receptionists.map((r) =>
-            r.id === command.userId || (member?.email && r.email && r.email.toLowerCase() === member.email.toLowerCase()) ? { ...r, status: "Active" } : r
-          ),
-        },
+      return applyStaffRestore(
+        state,
+        [toStaffRoleTarget(command.userId, command.scope)],
         command.actor,
-        `Restored staff user ${command.userId}`,
+        `Restored staff user ${command.userId}${command.scope?.role ? ` (${command.scope.role})` : ""}`,
       );
     }
     case "staff.permanently_deleted": {
-      const member = state.staffMembers.find((m) => m.id === command.userId)
-        || state.doctors.find((d) => d.id === command.userId)
-        || state.receptionists.find((r) => r.id === command.userId);
-      if (member?.email) deleteUserAccount(member.email);
-
-      const storedSoft = loadSoftDeletedStaffFromStorage();
-      delete storedSoft[command.userId];
-      if (member?.id) delete storedSoft[member.id];
-      if (member?.email) delete storedSoft[member.email.toLowerCase()];
-      saveSoftDeletedStaffToStorage(storedSoft);
-
-      const storedPerm = new Set(loadPermDeletedStaffFromStorage());
-      storedPerm.add(command.userId);
-      if (member?.id) storedPerm.add(member.id);
-      if (member?.email) storedPerm.add(member.email.toLowerCase());
-      savePermDeletedStaffToStorage(Array.from(storedPerm));
-
-      return appendAudit(
-        {
-          ...state,
-          staffMembers: state.staffMembers.filter((m) => m.id !== command.userId && (!member?.email || !m.email || m.email.toLowerCase() !== member.email.toLowerCase())),
-          doctors: state.doctors.filter((d) => d.id !== command.userId && (!member?.email || !d.email || d.email.toLowerCase() !== member.email.toLowerCase())),
-          receptionists: state.receptionists.filter((r) => r.id !== command.userId && (!member?.email || !r.email || r.email.toLowerCase() !== member.email.toLowerCase())),
-        },
+      return applyStaffPermanentDelete(
+        state,
+        [toStaffRoleTarget(command.userId, command.scope)],
         command.actor,
-        `Permanently deleted staff user ${command.userId}`,
+        `Permanently deleted staff user ${command.userId}${command.scope?.role ? ` (${command.scope.role})` : ""}`,
       );
     }
     case "staff.invitation_resent": {
@@ -2135,123 +2367,25 @@ function reducer(state: WorkspaceSnapshot, command: Command): WorkspaceSnapshot 
       );
     }
     case "staff.bulk_soft_deleted": {
-      const idSet = new Set(command.userIds);
-      const now = new Date().toISOString();
-      const clinicMap = new Map(state.clinics.map((c) => [c.id, c.name]));
-      state.staffMembers.forEach((m) => {
-        if (idSet.has(m.id) && m.email) deactivateUserAccount(m.email);
-      });
-
-      const storedSoft = loadSoftDeletedStaffFromStorage();
-      state.staffMembers.forEach((m) => {
-        if (idSet.has(m.id)) {
-          const prevClinicName = m.clinicId ? (clinicMap.get(m.clinicId) || m.previousClinicName || null) : m.previousClinicName || null;
-          const updatedM: StaffMember = {
-            ...m,
-            status: "Inactive",
-            deletedAt: now,
-            deletedBy: command.actor.name,
-            previousClinicId: m.clinicId || m.previousClinicId || null,
-            previousClinicName: prevClinicName,
-          };
-          storedSoft[m.id] = {
-            deletedAt: now,
-            deletedBy: command.actor.name,
-            previousClinicId: m.clinicId || m.previousClinicId || null,
-            previousClinicName: prevClinicName,
-            member: updatedM,
-          };
-        }
-      });
-      saveSoftDeletedStaffToStorage(storedSoft);
-
-      return appendAudit(
-        {
-          ...state,
-          staffMembers: state.staffMembers.map((m) =>
-            idSet.has(m.id)
-              ? {
-                  ...m,
-                  status: "Inactive",
-                  deletedAt: now,
-                  deletedBy: command.actor.name,
-                  previousClinicId: m.clinicId || m.previousClinicId,
-                  previousClinicName: m.clinicId ? (clinicMap.get(m.clinicId) || m.previousClinicName || null) : m.previousClinicName || null,
-                }
-              : m
-          ),
-          doctors: state.doctors.map((d) =>
-            idSet.has(d.id) ? { ...d, status: "Inactive" } : d
-          ),
-          receptionists: state.receptionists.map((r) =>
-            idSet.has(r.id) ? { ...r, status: "Inactive" } : r
-          ),
-        },
+      return applyStaffSoftDelete(
+        state,
+        command.userIds,
         command.actor,
         `Soft deleted ${command.userIds.length} staff members`,
       );
     }
     case "staff.bulk_restored": {
-      const idSet = new Set(command.userIds);
-      state.staffMembers.forEach((m) => {
-        if (idSet.has(m.id) && m.email) reactivateUserAccount(m.email);
-      });
-
-      const storedSoft = loadSoftDeletedStaffFromStorage();
-      command.userIds.forEach((id) => {
-        delete storedSoft[id];
-      });
-      saveSoftDeletedStaffToStorage(storedSoft);
-
-      return appendAudit(
-        {
-          ...state,
-          staffMembers: state.staffMembers.map((m) =>
-            idSet.has(m.id)
-              ? {
-                  ...m,
-                  status: m.tempPassword ? "Invited" : "Active",
-                  deletedAt: undefined,
-                  deletedBy: undefined,
-                }
-              : m
-          ),
-          doctors: state.doctors.map((d) =>
-            idSet.has(d.id) ? { ...d, status: "Active" } : d
-          ),
-          receptionists: state.receptionists.map((r) =>
-            idSet.has(r.id) ? { ...r, status: "Active" } : r
-          ),
-        },
+      return applyStaffRestore(
+        state,
+        command.userIds,
         command.actor,
         `Restored ${command.userIds.length} staff members`,
       );
     }
     case "staff.bulk_permanently_deleted": {
-      const idSet = new Set(command.userIds);
-      state.staffMembers.forEach((m) => {
-        if (idSet.has(m.id) && m.email) deleteUserAccount(m.email);
-      });
-
-      const storedSoft = loadSoftDeletedStaffFromStorage();
-      command.userIds.forEach((id) => {
-        delete storedSoft[id];
-      });
-      saveSoftDeletedStaffToStorage(storedSoft);
-
-      const storedPerm = new Set(loadPermDeletedStaffFromStorage());
-      command.userIds.forEach((id) => {
-        storedPerm.add(id);
-      });
-      savePermDeletedStaffToStorage(Array.from(storedPerm));
-
-      return appendAudit(
-        {
-          ...state,
-          staffMembers: state.staffMembers.filter((m) => !idSet.has(m.id)),
-          doctors: state.doctors.filter((d) => !idSet.has(d.id)),
-          receptionists: state.receptionists.filter((r) => !idSet.has(r.id)),
-        },
+      return applyStaffPermanentDelete(
+        state,
+        command.userIds,
         command.actor,
         `Permanently deleted ${command.userIds.length} staff members`,
       );
@@ -2572,12 +2706,12 @@ interface WorkspaceData {
   inviteSuperAdmin: (input: SuperAdminInput) => Promise<{ data: StaffMember; setupUrl?: string; emailSent?: boolean; emailId?: string; emailError?: string }>;
   inviteClinicAdmin: (input: ClinicAdminInput) => Promise<{ data: StaffMember; setupUrl?: string; emailSent?: boolean; emailId?: string; emailError?: string }>;
   deactivateStaff: (userId: string, reason: string) => Promise<void>;
-  softDeleteStaff: (userId: string) => Promise<void>;
-  bulkSoftDeleteStaff: (userIds: string[]) => Promise<void>;
-  restoreStaff: (userId: string) => Promise<void>;
-  bulkRestoreStaff: (userIds: string[]) => Promise<void>;
-  permanentlyDeleteStaff: (userId: string) => Promise<void>;
-  bulkPermanentlyDeleteStaff: (userIds: string[]) => Promise<void>;
+  softDeleteStaff: (userId: string, scope?: StaffActionScope) => Promise<void>;
+  bulkSoftDeleteStaff: (targets: Array<string | StaffRoleTarget>) => Promise<void>;
+  restoreStaff: (userId: string, scope?: StaffActionScope) => Promise<void>;
+  bulkRestoreStaff: (targets: Array<string | StaffRoleTarget>) => Promise<void>;
+  permanentlyDeleteStaff: (userId: string, scope?: StaffActionScope) => Promise<void>;
+  bulkPermanentlyDeleteStaff: (targets: Array<string | StaffRoleTarget>) => Promise<void>;
   softDeletePatient: (patientId: string) => Promise<void>;
   bulkSoftDeletePatients: (patientIds: string[]) => Promise<void>;
   restorePatient: (patientId: string) => Promise<void>;
@@ -2856,25 +2990,36 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (user?.role !== "clinic_admin") return;
     const expiredMembers = state.staffMembers.filter((m) => {
+      if (m.deletedAt || m.status === "Inactive") return false;
+      if (m.role === "super_admin") return false;
+      if (user.clinicId && m.clinicId && m.clinicId !== user.clinicId) return false;
       if (m.status !== "Invited" && m.status !== "Expired") return false;
       const evalResult = evaluateStaffInviteStatus(m, undefined, true);
       return evalResult.isExpired || evalResult.shouldAutoDelete || m.status === "Expired";
     });
     if (expiredMembers.length > 0) {
       const storedPermStaff = new Set(loadPermDeletedStaffFromStorage());
-      expiredMembers.forEach((m) => {
-        storedPermStaff.add(m.id);
-        removeInvitedAt(m.id, m.email);
-        if (m.email) {
+      const expiredTargets: StaffRoleTarget[] = expiredMembers.map((m) => ({
+        userId: m.id,
+        role: m.role,
+        clinicId: m.clinicId,
+        previousClinicId: m.previousClinicId,
+        email: m.email,
+      }));
+      expiredMembers.forEach((m, idx) => {
+        storedPermStaff.add(getStaffMemberKey(m));
+        removeInvitedAt(m.id, m.email, m.clinicId, m.role);
+        if (m.email && !hasOtherActiveStaffRoles(state.staffMembers, m.email, expiredTargets)) {
           deleteUserAccount(m.email);
         }
-        if (repository?.softDeleteStaff) {
-          repository.softDeleteStaff(m.id).catch(() => undefined);
+        const target = expiredTargets[idx];
+        if (repository?.softDeleteStaffRole) {
+          repository.softDeleteStaffRole(target).catch(() => undefined);
         }
       });
       savePermDeletedStaffToStorage(Array.from(storedPermStaff));
     }
-  }, [user?.role, state.staffMembers, repository]);
+  }, [user?.role, user?.clinicId, state.staffMembers, repository]);
 
   const value = useMemo<WorkspaceData>(() => {
     const clinicId = user?.clinicId;
@@ -2928,7 +3073,12 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
       allPatients: activeClinicPatients,
       doctors: clinicScope(clinicAssigned(state.doctors)).filter((d) => {
         if (d.status === "Inactive") return false;
-        const matchingStaff = state.staffMembers.find((m) => m.id === d.id || (d.email && m.email && m.email.toLowerCase() === d.email.toLowerCase()));
+        const matchingStaff = findMatchingStaffRoleMember(state.staffMembers, {
+          id: d.id,
+          role: "doctor",
+          clinicId: d.clinicId,
+          email: d.email,
+        });
         if (matchingStaff) {
           if (matchingStaff.deletedAt || matchingStaff.status === "Inactive") return false;
           const evalResult = evaluateStaffInviteStatus(matchingStaff, undefined, isClinicalAdmin);
@@ -2942,7 +3092,12 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
       }),
       receptionists: clinicScope(clinicAssigned(state.receptionists)).filter((r) => {
         if (r.status === "Inactive") return false;
-        const matchingStaff = state.staffMembers.find((m) => m.id === r.id || (r.email && m.email && m.email.toLowerCase() === r.email.toLowerCase()));
+        const matchingStaff = findMatchingStaffRoleMember(state.staffMembers, {
+          id: r.id,
+          role: "receptionist",
+          clinicId: r.clinicId,
+          email: r.email,
+        });
         if (matchingStaff) {
           if (matchingStaff.deletedAt || matchingStaff.status === "Inactive") return false;
           const evalResult = evaluateStaffInviteStatus(matchingStaff, undefined, isClinicalAdmin);
@@ -3029,7 +3184,12 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
 
             clinicScope(clinicAssigned(state.receptionists)).forEach((r) => {
               if (r.status === "Inactive") return;
-              const matchingStaff = state.staffMembers.find((m) => m.id === r.id || (r.email && m.email && m.email.toLowerCase() === r.email.toLowerCase() && m.clinicId === r.clinicId));
+              const matchingStaff = findMatchingStaffRoleMember(state.staffMembers, {
+                id: r.id,
+                role: "receptionist",
+                clinicId: r.clinicId,
+                email: r.email,
+              });
               if (matchingStaff && (matchingStaff.deletedAt || matchingStaff.status === "Inactive")) return;
               const staffObj: StaffMember = {
                 id: r.id,
@@ -3055,7 +3215,12 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
 
             clinicScope(clinicAssigned(state.doctors)).forEach((d) => {
               if (d.status === "Inactive") return;
-              const matchingStaff = state.staffMembers.find((m) => m.id === d.id || (d.email && m.email && m.email.toLowerCase() === d.email.toLowerCase() && m.clinicId === d.clinicId));
+              const matchingStaff = findMatchingStaffRoleMember(state.staffMembers, {
+                id: d.id,
+                role: "doctor",
+                clinicId: d.clinicId,
+                email: d.email,
+              });
               if (matchingStaff && (matchingStaff.deletedAt || matchingStaff.status === "Inactive")) return;
               const staffObj: StaffMember = {
                 id: d.id,
@@ -3085,18 +3250,21 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
       binStaffMembers: user && hasPermission(user.role, "people.manage")
         ? (() => {
             const storedPermStaff = new Set(loadPermDeletedStaffFromStorage());
-            return (isSuperAdmin
+            const filtered = (isSuperAdmin
               ? state.staffMembers
               : state.staffMembers.filter((m) =>
-                  !clinicId ||
-                  !m.clinicId ||
-                  allowedClinicIds.has(m.clinicId) ||
-                  m.clinicId === clinicId ||
-                  (m.previousClinicId && (allowedClinicIds.has(m.previousClinicId) || m.previousClinicId === clinicId))
+                  m.role !== "super_admin" &&
+                  (
+                    !clinicId ||
+                    !m.clinicId ||
+                    allowedClinicIds.has(m.clinicId) ||
+                    m.clinicId === clinicId ||
+                    (m.previousClinicId && (allowedClinicIds.has(m.previousClinicId) || m.previousClinicId === clinicId))
+                  )
                 )
             )
               .filter((m) => {
-                if (storedPermStaff.has(m.id) || (m.email && storedPermStaff.has(m.email.toLowerCase()))) {
+                if (storedPermStaff.has(getStaffMemberKey(m))) {
                   return false;
                 }
                 if (Boolean(m.deletedAt) || m.status === "Inactive") {
@@ -3107,7 +3275,7 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
                 if (isClinicalAdmin && (evalResult.isExpired || evalResult.status === "Expired" || m.status === "Expired")) {
                   return false;
                 }
-                if (m.clinicId && state.clinics.some((c) => c.id === m.clinicId && Boolean(c.deletedAt))) {
+                if (m.role !== "super_admin" && m.clinicId && state.clinics.some((c) => c.id === m.clinicId && Boolean(c.deletedAt))) {
                   return true;
                 }
                 return false;
@@ -3119,6 +3287,7 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
                 }
                 return m;
               });
+            return dedupeStaffMembers(filtered);
           })()
         : [],
       binPatients: user && (hasPermission(user.role, "people.manage") || hasPermission(user.role, "patients.read"))
@@ -3486,33 +3655,23 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
       },
       deleteClinic: async (id) => {
         const actor = requireUser(user, "platform.clinics.manage");
-        const associatedStaff = state.staffMembers.filter((m) => m.clinicId === id);
         dispatch({ type: "clinic.soft_deleted", id, actor });
         if (repository) {
           await repository.deleteClinic(id);
-          if (repository.softDeleteStaff) {
-            await Promise.allSettled(associatedStaff.map((m) => repository.softDeleteStaff!(m.id)));
-          }
           await refresh().catch(() => undefined);
         }
       },
       softDeleteClinic: async (id) => {
         const actor = requireUser(user, "platform.clinics.manage");
-        const associatedStaff = state.staffMembers.filter((m) => m.clinicId === id);
         dispatch({ type: "clinic.soft_deleted", id, actor });
         if (repository) {
           await repository.softDeleteClinic(id);
-          if (repository.softDeleteStaff) {
-            await Promise.allSettled(associatedStaff.map((m) => repository.softDeleteStaff!(m.id)));
-          }
           await refresh().catch(() => undefined);
         }
       },
       bulkSoftDeleteClinics: async (ids) => {
         const actor = requireUser(user, "platform.clinics.manage");
         if (!ids.length) return;
-        const idSet = new Set(ids);
-        const associatedStaff = state.staffMembers.filter((m) => m.clinicId && idSet.has(m.clinicId));
         dispatch({ type: "clinic.bulk_soft_deleted", ids, actor });
         if (repository) {
           if (repository.bulkSoftDeleteClinics) {
@@ -3520,31 +3679,20 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
           } else {
             await Promise.all(ids.map((id) => repository.softDeleteClinic(id)));
           }
-          if (repository.bulkSoftDeleteStaff) {
-            await repository.bulkSoftDeleteStaff(associatedStaff.map((m) => m.id)).catch(() => undefined);
-          } else if (repository.softDeleteStaff) {
-            await Promise.allSettled(associatedStaff.map((m) => repository.softDeleteStaff!(m.id)));
-          }
           await refresh().catch(() => undefined);
         }
       },
       restoreClinic: async (id) => {
         const actor = requireUser(user, "platform.clinics.manage");
-        const associatedStaff = state.staffMembers.filter((m) => m.clinicId === id || m.previousClinicId === id);
         dispatch({ type: "clinic.restored", id, actor });
         if (repository) {
           await repository.restoreClinic(id);
-          if (repository.restoreStaff) {
-            await Promise.allSettled(associatedStaff.map((m) => repository.restoreStaff!(m.id)));
-          }
           await refresh().catch(() => undefined);
         }
       },
       bulkRestoreClinics: async (ids) => {
         const actor = requireUser(user, "platform.clinics.manage");
         if (!ids.length) return;
-        const idSet = new Set(ids);
-        const associatedStaff = state.staffMembers.filter((m) => (m.clinicId && idSet.has(m.clinicId)) || (m.previousClinicId && idSet.has(m.previousClinicId)));
         dispatch({ type: "clinic.bulk_restored", ids, actor });
         if (repository) {
           if (repository.bulkRestoreClinics) {
@@ -3552,42 +3700,26 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
           } else {
             await Promise.all(ids.map((id) => repository.restoreClinic(id)));
           }
-          if (repository.bulkRestoreStaff) {
-            await repository.bulkRestoreStaff(associatedStaff.map((m) => m.id)).catch(() => undefined);
-          } else if (repository.restoreStaff) {
-            await Promise.allSettled(associatedStaff.map((m) => repository.restoreStaff!(m.id)));
-          }
           await refresh().catch(() => undefined);
         }
       },
       permanentlyDeleteClinic: async (id) => {
         const actor = requireUser(user, "platform.clinics.manage");
-        const associatedStaff = state.staffMembers.filter((m) => m.clinicId === id || m.previousClinicId === id);
         dispatch({ type: "clinic.permanently_deleted", id, actor });
         if (repository) {
           await repository.permanentlyDeleteClinic(id);
-          if (repository.permanentlyDeleteStaff) {
-            await Promise.allSettled(associatedStaff.map((m) => repository.permanentlyDeleteStaff!(m.id)));
-          }
           await refresh().catch(() => undefined);
         }
       },
       bulkPermanentlyDeleteClinics: async (ids) => {
         const actor = requireUser(user, "platform.clinics.manage");
         if (!ids.length) return;
-        const idSet = new Set(ids);
-        const associatedStaff = state.staffMembers.filter((m) => (m.clinicId && idSet.has(m.clinicId)) || (m.previousClinicId && idSet.has(m.previousClinicId)));
         dispatch({ type: "clinic.bulk_permanently_deleted", ids, actor });
         if (repository) {
           if (repository.bulkPermanentlyDeleteClinics) {
             await repository.bulkPermanentlyDeleteClinics(ids);
           } else {
             await Promise.all(ids.map((id) => repository.permanentlyDeleteClinic(id)));
-          }
-          if (repository.bulkPermanentlyDeleteStaff) {
-            await repository.bulkPermanentlyDeleteStaff(associatedStaff.map((m) => m.id)).catch(() => undefined);
-          } else if (repository.permanentlyDeleteStaff) {
-            await Promise.allSettled(associatedStaff.map((m) => repository.permanentlyDeleteStaff!(m.id)));
           }
           await refresh().catch(() => undefined);
         }
@@ -3596,19 +3728,12 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
         const actor = requireUser(user, "platform.clinics.manage");
         const trashIds = state.clinics.filter((c) => Boolean(c.deletedAt)).map((c) => c.id);
         if (!trashIds.length) return;
-        const idSet = new Set(trashIds);
-        const associatedStaff = state.staffMembers.filter((m) => (m.clinicId && idSet.has(m.clinicId)) || (m.previousClinicId && idSet.has(m.previousClinicId)));
         dispatch({ type: "clinic.bulk_permanently_deleted", ids: trashIds, actor });
         if (repository) {
           if (repository.bulkPermanentlyDeleteClinics) {
             await repository.bulkPermanentlyDeleteClinics(trashIds);
           } else {
             await Promise.all(trashIds.map((id) => repository.permanentlyDeleteClinic(id)));
-          }
-          if (repository.bulkPermanentlyDeleteStaff) {
-            await repository.bulkPermanentlyDeleteStaff(associatedStaff.map((m) => m.id)).catch(() => undefined);
-          } else if (repository.permanentlyDeleteStaff) {
-            await Promise.allSettled(associatedStaff.map((m) => repository.permanentlyDeleteStaff!(m.id)));
           }
           await refresh().catch(() => undefined);
         }
@@ -3850,107 +3975,46 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
           await refresh().catch(() => undefined);
         }
       },
-      softDeleteStaff: async (userId: string) => {
+      softDeleteStaff: async (userId: string, scope?: StaffActionScope) => {
         const actor = requireUser(user, "people.manage");
-        let target = state.staffMembers.find((member) => member.id === userId);
-        if (!target) {
-          const doc = state.doctors.find((d) => d.id === userId);
-          if (doc) {
-            target = {
-              id: doc.id,
-              clinicId: doc.clinicId,
-              name: doc.name,
-              email: doc.email,
-              phone: doc.phone,
-              role: "doctor",
-              status: (doc.status as any) || "Active",
-              specialty: doc.specialty,
-            };
-          } else {
-            const rec = state.receptionists.find((r) => r.id === userId);
-            if (rec) {
-              target = {
-                id: rec.id,
-                clinicId: rec.clinicId,
-                name: rec.name,
-                email: rec.email,
-                phone: rec.phone,
-                role: "receptionist",
-                status: (rec.status as any) || "Active",
-                shift: rec.shift,
-              };
-            }
-          }
-        }
+        const { targets, members } = resolveStaffTargets(state, [toStaffRoleTarget(userId, scope)]);
+        const targetSpec = targets[0];
+        const target = members[0];
         if (!target) throw new Error("Staff member was not found");
         if (target.id === actor.userId) throw new Error("You cannot delete your own account");
+        const targetClinicId = target.clinicId ?? target.previousClinicId ?? targetSpec.clinicId;
         if (
           actor.role !== "super_admin" &&
-          target.clinicId &&
-          actor.clinicId &&
-          target.clinicId !== actor.clinicId
+          (target.role === "super_admin" || (targetClinicId && actor.clinicId && targetClinicId !== actor.clinicId))
         ) {
           throw new Error("You can only manage users within your clinic");
         }
 
-        if (target.email) {
-          deactivateUserAccount(target.email);
+        if (repository?.softDeleteStaffRole) {
+          await repository.softDeleteStaffRole(targetSpec);
+        } else if (repository?.softDeleteStaff) {
+          await repository.softDeleteStaff(userId);
         }
-        dispatch({ type: "staff.soft_deleted", userId, actor });
 
-        if (repository?.softDeleteStaff) {
-          try {
-            await repository.softDeleteStaff(userId);
-          } catch (err) {
-            console.warn("Backend soft-delete failed, local state updated:", err);
-          }
+        dispatch({ type: "staff.soft_deleted", userId: targetSpec.userId, scope: targetSpec, actor });
+        if (repository) {
           await refresh().catch(() => undefined);
         }
       },
-      restoreStaff: async (userId: string) => {
+      restoreStaff: async (userId: string, scope?: StaffActionScope) => {
         const actor = requireUser(user, "people.manage");
-        let target = state.staffMembers.find((member) => member.id === userId);
-        if (!target) {
-          const doc = state.doctors.find((d) => d.id === userId);
-          if (doc) {
-            target = {
-              id: doc.id,
-              clinicId: doc.clinicId,
-              name: doc.name,
-              email: doc.email,
-              phone: doc.phone,
-              role: "doctor",
-              status: "Inactive",
-              specialty: doc.specialty,
-            };
-          } else {
-            const rec = state.receptionists.find((r) => r.id === userId);
-            if (rec) {
-              target = {
-                id: rec.id,
-                clinicId: rec.clinicId,
-                name: rec.name,
-                email: rec.email,
-                phone: rec.phone,
-                role: "receptionist",
-                status: "Inactive",
-                shift: rec.shift,
-              };
-            }
-          }
-        }
+        const { targets, members } = resolveStaffTargets(state, [toStaffRoleTarget(userId, scope)]);
+        const targetSpec = targets[0];
+        const target = members[0];
         if (!target) throw new Error("Staff member was not found");
+        const targetClinicId = target.clinicId || target.previousClinicId || targetSpec.clinicId || targetSpec.previousClinicId;
         if (
           actor.role !== "super_admin" &&
-          target.clinicId &&
-          actor.clinicId &&
-          target.clinicId !== actor.clinicId &&
-          target.previousClinicId !== actor.clinicId
+          (target.role === "super_admin" || (targetClinicId && actor.clinicId && targetClinicId !== actor.clinicId))
         ) {
           throw new Error("You can only manage users within your clinic");
         }
 
-        const targetClinicId = target.clinicId || target.previousClinicId;
         if (targetClinicId) {
           const clinicInTrash = state.clinics.find((c) => c.id === targetClinicId && Boolean(c.deletedAt));
           if (clinicInTrash) {
@@ -3958,145 +4022,136 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
           }
         }
 
-        if (target.email) {
-          reactivateUserAccount(target.email);
+        if (repository?.restoreStaffRole) {
+          await repository.restoreStaffRole(targetSpec);
+        } else if (repository?.restoreStaff) {
+          await repository.restoreStaff(userId);
         }
-        dispatch({ type: "staff.restored", userId, actor });
 
-        if (repository?.restoreStaff) {
-          try {
-            await repository.restoreStaff(userId);
-          } catch (err) {
-            console.warn("Backend restore failed, local state updated:", err);
-          }
+        dispatch({ type: "staff.restored", userId: targetSpec.userId, scope: targetSpec, actor });
+        if (repository) {
           await refresh().catch(() => undefined);
         }
       },
-      permanentlyDeleteStaff: async (userId: string) => {
+      permanentlyDeleteStaff: async (userId: string, scope?: StaffActionScope) => {
         const actor = requireUser(user, "people.manage");
-        const target = state.staffMembers.find((member) => member.id === userId);
+        const { targets, members } = resolveStaffTargets(state, [toStaffRoleTarget(userId, scope)]);
+        const targetSpec = targets[0];
+        const target = members[0];
+        const targetClinicId = target?.clinicId ?? target?.previousClinicId ?? targetSpec.clinicId ?? targetSpec.previousClinicId;
         if (
           actor.role !== "super_admin" &&
-          target &&
-          target.clinicId &&
-          actor.clinicId &&
-          target.clinicId !== actor.clinicId &&
-          target.previousClinicId !== actor.clinicId
+          (target?.role === "super_admin" || targetSpec.role === "super_admin" || (targetClinicId && actor.clinicId && targetClinicId !== actor.clinicId))
         ) {
           throw new Error("You can only manage users within your clinic");
         }
 
-        if (target?.email) {
-          deleteUserAccount(target.email);
-        }
-        dispatch({ type: "staff.permanently_deleted", userId, actor });
-
-        if (repository?.permanentlyDeleteStaff) {
-          try {
-            await repository.permanentlyDeleteStaff(userId);
-          } catch (err) {
-            console.warn("Backend permanent delete failed, local state updated:", err);
-          }
-          await refresh().catch(() => undefined);
-        }
-      },
-      bulkSoftDeleteStaff: async (userIds: string[]) => {
-        const actor = requireUser(user, "people.manage");
-        const filteredIds = userIds.filter((id) => {
-          if (id === actor.userId) return false;
-          if (actor.role === "super_admin") return true;
-          const target = state.staffMembers.find((m) => m.id === id);
-          return !target || !target.clinicId || !actor.clinicId || target.clinicId === actor.clinicId;
-        });
-        if (!filteredIds.length) return;
-
-        filteredIds.forEach((id) => {
-          const target = state.staffMembers.find((m) => m.id === id);
-          if (target?.email) deactivateUserAccount(target.email);
-        });
-        dispatch({ type: "staff.bulk_soft_deleted", userIds: filteredIds, actor });
-
-        if (repository?.bulkSoftDeleteStaff) {
-          try {
-            await repository.bulkSoftDeleteStaff(filteredIds);
-          } catch (err) {
-            console.warn("Backend bulk soft-delete failed, local state updated:", err);
-          }
-          await refresh().catch(() => undefined);
-        } else if (repository?.softDeleteStaff) {
-          for (const id of filteredIds) {
-            try {
-              await repository.softDeleteStaff(id);
-            } catch (err) {
-              console.warn(`Backend soft-delete for user ${id} failed:`, err);
-            }
-          }
-          await refresh().catch(() => undefined);
-        }
-      },
-      bulkRestoreStaff: async (userIds: string[]) => {
-        const actor = requireUser(user, "people.manage");
-        const filteredIds = userIds.filter((id) => {
-          if (actor.role === "super_admin") return true;
-          const target = state.staffMembers.find((m) => m.id === id);
-          return !target || !target.clinicId || !actor.clinicId || target.clinicId === actor.clinicId || target.previousClinicId === actor.clinicId;
-        });
-        if (!filteredIds.length) return;
-
-        filteredIds.forEach((id) => {
-          const target = state.staffMembers.find((m) => m.id === id);
-          if (target?.email) reactivateUserAccount(target.email);
-        });
-        dispatch({ type: "staff.bulk_restored", userIds: filteredIds, actor });
-
-        if (repository?.bulkRestoreStaff) {
-          try {
-            await repository.bulkRestoreStaff(filteredIds);
-          } catch (err) {
-            console.warn("Backend bulk restore failed, local state updated:", err);
-          }
-          await refresh().catch(() => undefined);
-        } else if (repository?.restoreStaff) {
-          for (const id of filteredIds) {
-            try {
-              await repository.restoreStaff(id);
-            } catch (err) {
-              console.warn(`Backend restore for user ${id} failed:`, err);
-            }
-          }
-          await refresh().catch(() => undefined);
-        }
-      },
-      bulkPermanentlyDeleteStaff: async (userIds: string[]) => {
-        const actor = requireUser(user, "people.manage");
-        const filteredIds = userIds.filter((id) => {
-          if (actor.role === "super_admin") return true;
-          const target = state.staffMembers.find((m) => m.id === id);
-          return !target || !target.clinicId || !actor.clinicId || target.clinicId === actor.clinicId || target.previousClinicId === actor.clinicId;
-        });
-        if (!filteredIds.length) return;
-
-        filteredIds.forEach((id) => {
-          const target = state.staffMembers.find((m) => m.id === id);
-          if (target?.email) deleteUserAccount(target.email);
-        });
-        dispatch({ type: "staff.bulk_permanently_deleted", userIds: filteredIds, actor });
-
-        if (repository?.bulkPermanentlyDeleteStaff) {
-          try {
-            await repository.bulkPermanentlyDeleteStaff(filteredIds);
-          } catch (err) {
-            console.warn("Backend bulk permanent delete failed, local state updated:", err);
-          }
-          await refresh().catch(() => undefined);
+        if (repository?.permanentlyDeleteStaffRole) {
+          await repository.permanentlyDeleteStaffRole(targetSpec);
         } else if (repository?.permanentlyDeleteStaff) {
-          for (const id of filteredIds) {
-            try {
-              await repository.permanentlyDeleteStaff(id);
-            } catch (err) {
-              console.warn(`Backend permanent delete for user ${id} failed:`, err);
-            }
+          await repository.permanentlyDeleteStaff(userId);
+        }
+
+        dispatch({ type: "staff.permanently_deleted", userId: targetSpec.userId, scope: targetSpec, actor });
+        if (repository) {
+          await refresh().catch(() => undefined);
+        }
+      },
+      bulkSoftDeleteStaff: async (items: Array<string | StaffRoleTarget>) => {
+        const actor = requireUser(user, "people.manage");
+        const { targets } = resolveStaffTargets(state, items);
+        const filteredTargets = targets.filter((t) => {
+          if (t.userId === actor.userId) return false;
+          if (actor.role === "super_admin") return true;
+          if (t.role === "super_admin") return false;
+          const targetClinicId = t.clinicId ?? t.previousClinicId;
+          return !targetClinicId || !actor.clinicId || targetClinicId === actor.clinicId;
+        });
+        if (!filteredTargets.length) return;
+
+        if (repository?.bulkSoftDeleteStaffRoles) {
+          await repository.bulkSoftDeleteStaffRoles(filteredTargets);
+        } else if (repository?.softDeleteStaffRole) {
+          for (const target of filteredTargets) {
+            await repository.softDeleteStaffRole(target);
           }
+        } else if (repository?.bulkSoftDeleteStaff) {
+          await repository.bulkSoftDeleteStaff(filteredTargets.map((t) => t.userId));
+        } else if (repository?.softDeleteStaff) {
+          for (const target of filteredTargets) {
+            await repository.softDeleteStaff(target.userId);
+          }
+        }
+
+        dispatch({ type: "staff.bulk_soft_deleted", userIds: filteredTargets, actor });
+        if (repository) {
+          await refresh().catch(() => undefined);
+        }
+      },
+      bulkRestoreStaff: async (items: Array<string | StaffRoleTarget>) => {
+        const actor = requireUser(user, "people.manage");
+        const { targets } = resolveStaffTargets(state, items);
+        const filteredTargets = targets.filter((t) => {
+          if (actor.role === "super_admin") return true;
+          if (t.role === "super_admin") return false;
+          const targetClinicId = t.clinicId ?? t.previousClinicId;
+          return !targetClinicId || !actor.clinicId || targetClinicId === actor.clinicId;
+        });
+        if (!filteredTargets.length) return;
+
+        for (const target of filteredTargets) {
+          const targetClinicId = target.clinicId ?? target.previousClinicId;
+          if (targetClinicId && state.clinics.some((c) => c.id === targetClinicId && Boolean(c.deletedAt))) {
+            throw new Error("Clinic is currently in Trash. Restore the clinic first.");
+          }
+        }
+
+        if (repository?.bulkRestoreStaffRoles) {
+          await repository.bulkRestoreStaffRoles(filteredTargets);
+        } else if (repository?.restoreStaffRole) {
+          for (const target of filteredTargets) {
+            await repository.restoreStaffRole(target);
+          }
+        } else if (repository?.bulkRestoreStaff) {
+          await repository.bulkRestoreStaff(filteredTargets.map((t) => t.userId));
+        } else if (repository?.restoreStaff) {
+          for (const target of filteredTargets) {
+            await repository.restoreStaff(target.userId);
+          }
+        }
+
+        dispatch({ type: "staff.bulk_restored", userIds: filteredTargets, actor });
+        if (repository) {
+          await refresh().catch(() => undefined);
+        }
+      },
+      bulkPermanentlyDeleteStaff: async (items: Array<string | StaffRoleTarget>) => {
+        const actor = requireUser(user, "people.manage");
+        const { targets } = resolveStaffTargets(state, items);
+        const filteredTargets = targets.filter((t) => {
+          if (actor.role === "super_admin") return true;
+          if (t.role === "super_admin") return false;
+          const targetClinicId = t.clinicId ?? t.previousClinicId;
+          return !targetClinicId || !actor.clinicId || targetClinicId === actor.clinicId;
+        });
+        if (!filteredTargets.length) return;
+
+        if (repository?.bulkPermanentlyDeleteStaffRoles) {
+          await repository.bulkPermanentlyDeleteStaffRoles(filteredTargets);
+        } else if (repository?.permanentlyDeleteStaffRole) {
+          for (const target of filteredTargets) {
+            await repository.permanentlyDeleteStaffRole(target);
+          }
+        } else if (repository?.bulkPermanentlyDeleteStaff) {
+          await repository.bulkPermanentlyDeleteStaff(filteredTargets.map((t) => t.userId));
+        } else if (repository?.permanentlyDeleteStaff) {
+          for (const target of filteredTargets) {
+            await repository.permanentlyDeleteStaff(target.userId);
+          }
+        }
+
+        dispatch({ type: "staff.bulk_permanently_deleted", userIds: filteredTargets, actor });
+        if (repository) {
           await refresh().catch(() => undefined);
         }
       },

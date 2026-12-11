@@ -41,6 +41,7 @@ import { sendInvitationEmail, getAppBaseUrl, registerLocalInviteToken } from "..
 import { deactivateClinicAccounts, reactivateClinicAccounts, deleteClinicAccounts } from "../account-store";
 import { supabaseConfig } from "./config";
 import { formatAuditAction } from "../prescription-fields";
+import type { StaffRoleTarget } from "../staff-visibility";
 
 // Supabase query results are validated and normalized at this repository boundary.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -306,16 +307,21 @@ export class SupabaseWorkspaceRepository implements WorkspaceRepository {
     const hospital = clinicRows.find((row) => row.is_current) ?? clinicRows[0];
     if (!hospital) return EMPTY_SNAPSHOT;
 
-    const deletedStaffIds = new Set(
-      ((membershipsResult.data ?? []) as Row[])
-        .filter((r) => r.active === false || Boolean(r.deleted_at) || r.status === "Inactive")
-        .map((r) => r.user_id),
-    );
+    const staffRows = (membershipsResult.data ?? []) as Row[];
+    const doctorStaffRows = staffRows.filter((r) => r.role_code === "doctor");
 
     const doctors: Doctor[] = ((doctorsResult.data ?? []) as Row[])
-      .filter((row) => row.status !== "Inactive" && !deletedStaffIds.has(row.user_id))
+      .filter((row) => {
+        if (row.status === "Inactive") return false;
+        const matchingRows = doctorStaffRows.filter((r) => r.user_id === row.user_id);
+        if (matchingRows.length === 0) return true;
+        return matchingRows.some((r) => r.active !== false && !r.deleted_at && r.status !== "Inactive");
+      })
       .map((row) => {
-        const staffRow = ((membershipsResult.data ?? []) as Row[]).find((m) => m.user_id === row.user_id);
+        const staffRow =
+          doctorStaffRows.find((m) => m.user_id === row.user_id && m.active !== false && !m.deleted_at && m.status !== "Inactive") ??
+          doctorStaffRows.find((m) => m.user_id === row.user_id) ??
+          staffRows.find((m) => m.user_id === row.user_id);
         return {
           id: row.user_id,
           clinicId: staffRow?.hospital_id ?? hospital.id,
@@ -1625,83 +1631,179 @@ export class SupabaseWorkspaceRepository implements WorkspaceRepository {
     };
   }
 
-  async softDeleteStaff(userId: string): Promise<void> {
+  private buildStaffRpcParams(target: StaffRoleTarget) {
+    const hospitalId =
+      target.role === "super_admin"
+        ? null
+        : (target.clinicId || target.previousClinicId || null);
+    return {
+      p_user_id: target.userId,
+      p_role_code: target.role ?? null,
+      p_hospital_id: hospitalId,
+    };
+  }
+
+  private isMissingStaffScopeSignature(error: { code?: string; message?: string } | null | undefined): boolean {
+    if (!error) return false;
+    const msg = (error.message || "").toLowerCase();
+    return (
+      error.code === "PGRST202" ||
+      error.code === "42883" ||
+      msg.includes("p_role_code") ||
+      msg.includes("p_hospital_id") ||
+      msg.includes("could not find the function")
+    );
+  }
+
+  async softDeleteStaffRole(target: StaffRoleTarget): Promise<void> {
     const now = new Date().toISOString();
-    const { error } = await this.client.rpc("soft_delete_staff_member", {
-      p_user_id: userId,
-    });
-    if (error) {
-      let updateResult = await this.client
-        .from("staff_memberships")
-        .update({ active: false, status: "Inactive", deleted_at: now, updated_at: now })
-        .eq("user_id", userId);
-      if (updateResult.error) {
-        updateResult = await this.client
-          .from("staff_memberships")
-          .update({ active: false, updated_at: now })
-          .eq("user_id", userId);
+    const params = this.buildStaffRpcParams(target);
+    const { error } = await this.client.rpc("soft_delete_staff_member", params);
+
+    if (!error) return;
+
+    if (target.role) {
+      if (this.isMissingStaffScopeSignature(error)) {
+        const directQuery = target.role === "super_admin"
+          ? this.client
+              .from("platform_admins")
+              .update({ active: false, deleted_at: now, updated_at: now })
+              .eq("user_id", target.userId)
+          : params.p_hospital_id
+            ? this.client
+                .from("staff_roles")
+                .update({ deleted_at: now })
+                .eq("user_id", target.userId)
+                .eq("role_code", target.role)
+                .eq("hospital_id", params.p_hospital_id)
+            : this.client
+                .from("staff_roles")
+                .update({ deleted_at: now })
+                .eq("user_id", target.userId)
+                .eq("role_code", target.role);
+
+        const directResult = await directQuery;
+        if (!directResult.error) return;
       }
-      if (updateResult.error) {
-        console.warn("Could not soft delete staff via RPC or direct update:", error, updateResult.error);
-        throw toSafeBackendError(error, "Failed to delete user");
-      }
+      console.warn("Could not soft delete role-scoped staff via RPC:", error);
+      throw toSafeBackendError(error, "Failed to delete selected user role");
     }
 
-    // Ensure any invite tokens matching this user ID or token MD5 are also marked deleted
-    // so list_current_staff() immediately reflects deleted_at across both Super Admin and Clinical Admin portals
-    await this.client
-      .from("invite_tokens")
-      .update({ deleted_at: now, expires_at: new Date(Date.now() - 1000).toISOString() })
-      .or(`user_id.eq.${userId},token.eq.${userId}`)
-      .catch(() => undefined);
+    let updateResult = await this.client
+      .from("staff_memberships")
+      .update({ active: false, status: "Inactive", deleted_at: now, updated_at: now })
+      .eq("user_id", target.userId);
+    if (updateResult.error) {
+      updateResult = await this.client
+        .from("staff_memberships")
+        .update({ active: false, updated_at: now })
+        .eq("user_id", target.userId);
+    }
+    if (updateResult.error) {
+      console.warn("Could not soft delete staff via RPC or direct update:", error, updateResult.error);
+      throw toSafeBackendError(error, "Failed to delete user");
+    }
+  }
+
+  async softDeleteStaff(userId: string): Promise<void> {
+    await this.softDeleteStaffRole({ userId });
+  }
+
+  async restoreStaffRole(target: StaffRoleTarget): Promise<void> {
+    const now = new Date().toISOString();
+    const params = this.buildStaffRpcParams(target);
+    const { error } = await this.client.rpc("restore_staff_member", params);
+
+    if (!error) return;
+
+    if (target.role) {
+      if (this.isMissingStaffScopeSignature(error)) {
+        const directQuery = target.role === "super_admin"
+          ? this.client
+              .from("platform_admins")
+              .update({ active: true, deleted_at: null, updated_at: now })
+              .eq("user_id", target.userId)
+          : params.p_hospital_id
+            ? this.client
+                .from("staff_roles")
+                .update({ deleted_at: null })
+                .eq("user_id", target.userId)
+                .eq("role_code", target.role)
+                .eq("hospital_id", params.p_hospital_id)
+            : this.client
+                .from("staff_roles")
+                .update({ deleted_at: null })
+                .eq("user_id", target.userId)
+                .eq("role_code", target.role);
+
+        const directResult = await directQuery;
+        if (!directResult.error) return;
+      }
+      console.warn("Could not restore role-scoped staff via RPC:", error);
+      throw toSafeBackendError(error, "Failed to restore selected user role");
+    }
+
+    let updateResult = await this.client
+      .from("staff_memberships")
+      .update({ active: true, status: "Active", deleted_at: null, updated_at: now })
+      .eq("user_id", target.userId);
+    if (updateResult.error) {
+      updateResult = await this.client
+        .from("staff_memberships")
+        .update({ active: true, updated_at: now })
+        .eq("user_id", target.userId);
+    }
+    if (updateResult.error) {
+      console.warn("Could not restore staff via RPC or direct update:", error, updateResult.error);
+      throw toSafeBackendError(error, "Failed to restore user");
+    }
   }
 
   async restoreStaff(userId: string): Promise<void> {
-    const now = new Date().toISOString();
-    const { error } = await this.client.rpc("restore_staff_member", {
-      p_user_id: userId,
-    });
-    if (error) {
-      let updateResult = await this.client
-        .from("staff_memberships")
-        .update({ active: true, status: "Active", deleted_at: null, updated_at: now })
-        .eq("user_id", userId);
-      if (updateResult.error) {
-        updateResult = await this.client
-          .from("staff_memberships")
-          .update({ active: true, updated_at: now })
-          .eq("user_id", userId);
-      }
-      if (updateResult.error) {
-        console.warn("Could not restore staff via RPC or direct update:", error, updateResult.error);
-        throw toSafeBackendError(error, "Failed to restore user");
-      }
+    await this.restoreStaffRole({ userId });
+  }
+
+  async permanentlyDeleteStaffRole(target: StaffRoleTarget): Promise<void> {
+    const params = this.buildStaffRpcParams(target);
+    const { error } = await this.client.rpc("permanently_delete_staff_user", params);
+    if (!error) return;
+
+    if (target.role) {
+      console.warn("Could not permanently delete role-scoped staff via RPC:", error);
+      throw toSafeBackendError(error, "Failed to permanently delete selected user role");
     }
 
-    // Ensure any invite tokens matching this user ID or token MD5 are also restored
-    await this.client
-      .from("invite_tokens")
-      .update({ deleted_at: null })
-      .or(`user_id.eq.${userId},token.eq.${userId}`)
-      .catch(() => undefined);
+    const { error: deleteError } = await this.client
+      .from("staff_memberships")
+      .delete()
+      .eq("user_id", target.userId);
+    if (deleteError) {
+      await this.client
+        .from("staff_memberships")
+        .update({ active: false, status: "Inactive", deleted_at: new Date().toISOString() })
+        .eq("user_id", target.userId);
+    }
   }
 
   async permanentlyDeleteStaff(userId: string): Promise<void> {
-    const { error } = await this.client.rpc("permanently_delete_staff_user", {
-      p_user_id: userId,
-    });
-    if (error) {
-      const { error: deleteError } = await this.client
-        .from("staff_memberships")
-        .delete()
-        .eq("user_id", userId);
-      if (deleteError) {
-        // Fallback to deactivation if constrained
-        await this.client
-          .from("staff_memberships")
-          .update({ active: false, status: "Inactive", deleted_at: new Date().toISOString() })
-          .eq("user_id", userId);
-      }
+    await this.permanentlyDeleteStaffRole({ userId });
+  }
+
+  async bulkSoftDeleteStaffRoles(targets: StaffRoleTarget[]): Promise<void> {
+    for (const target of targets) {
+      await this.softDeleteStaffRole(target);
+    }
+  }
+
+  async bulkRestoreStaffRoles(targets: StaffRoleTarget[]): Promise<void> {
+    for (const target of targets) {
+      await this.restoreStaffRole(target);
+    }
+  }
+
+  async bulkPermanentlyDeleteStaffRoles(targets: StaffRoleTarget[]): Promise<void> {
+    for (const target of targets) {
+      await this.permanentlyDeleteStaffRole(target);
     }
   }
 

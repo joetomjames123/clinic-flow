@@ -16,7 +16,7 @@ import {
   evaluateStaffInviteStatus,
   getStaffEmailRoleClinicKey,
   getStaffMemberKey,
-  resolveSelectedStaffUserIds,
+  resolveSelectedStaffTargets,
   toggleStaffSelectionKey,
 } from "@/lib/workspace-data";
 import { UserMinus, UserPlus, Eye, EyeOff, Building2, ShieldCheck, Stethoscope, UserCog, Mail, Phone, Trash2, RotateCw, Send, CheckSquare, AlertTriangle, CheckCircle2, Check, Copy, KeyRound, Pencil, Search } from "lucide-react";
@@ -669,10 +669,10 @@ function UsersPage() {
     if (selectedIds.size === 0) return;
     setIsBulkDeleting(true);
     try {
-      const ids = resolveSelectedStaffUserIds(deletableStaff, selectedIds);
-      if (ids.length === 0) return;
-      await bulkSoftDeleteStaff(ids);
-      toast.success(`${selectedIds.size} user${selectedIds.size === 1 ? "" : "s"} moved to Trash`);
+      const targets = resolveSelectedStaffTargets(deletableStaff, selectedIds);
+      if (targets.length === 0) return;
+      await bulkSoftDeleteStaff(targets);
+      toast.success(`${targets.length} user role${targets.length === 1 ? "" : "s"} moved to Trash`);
       setSelectedIds(new Set());
       setShowBulkDeleteDialog(false);
     } catch (error) {
@@ -685,16 +685,18 @@ function UsersPage() {
   const handleConfirmDelete = async () => {
     if (!deleteTarget) return;
     try {
-      await softDeleteStaff(deleteTarget.id);
+      await softDeleteStaff(deleteTarget.id, {
+        role: deleteTarget.role,
+        clinicId: deleteTarget.clinicId,
+        previousClinicId: deleteTarget.previousClinicId,
+        email: deleteTarget.email,
+      });
       setSelectedIds((prev) => {
         const next = new Set(prev);
         next.delete(getStaffMemberKey(deleteTarget));
-        deletableStaff
-          .filter((m) => m.id === deleteTarget.id)
-          .forEach((m) => next.delete(getStaffMemberKey(m)));
         return next;
       });
-      toast.success(`${deleteTarget.name} has been moved to Trash.`);
+      toast.success(`${deleteTarget.name} (${deleteTarget.role.replace("_", " ")}) has been moved to Trash.`);
       setDeleteTarget(null);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to move user to Trash");
