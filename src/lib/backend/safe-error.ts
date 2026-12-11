@@ -13,6 +13,7 @@ type BackendErrorLike = {
 };
 
 const SAFE_MESSAGE_PATTERNS: ReadonlyArray<RegExp> = [
+  /^10-Day Hold active:/,
   /^A clinic workspace is required$/,
   /^A hospital must be selected$/,
   /^An active hospital membership is required$/,

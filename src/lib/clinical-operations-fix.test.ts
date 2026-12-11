@@ -182,3 +182,62 @@ test("prescription deletion is restricted strictly to clinic_admin across SQL RP
     "Prescription not found",
   );
 });
+
+test("prescriptions use Trash lifecycle and 10-Day Hold is enforced across Trash UI, state, and SQL", async () => {
+  const workspaceSource = await readFile(
+    new URL("./workspace-data.tsx", import.meta.url),
+    "utf8",
+  );
+  const binRouteSource = await readFile(
+    new URL("../routes/app.clinics.bin.tsx", import.meta.url),
+    "utf8",
+  );
+  const holdMigration = await readFile(
+    new URL(
+      "../../supabase/migrations/20261211160000_trash_prescriptions_and_10day_hold.sql",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+
+  // 10-Day Hold enforcement helper and call sites in workspace-data.tsx
+  assert.match(workspaceSource, /function assertEligibleForPermanentDelete\(deletedAt\?: string, itemLabel = "item"\): void/);
+  assert.match(workspaceSource, /10-Day Hold active:/);
+  assert.match(workspaceSource, /permanentlyDeleteClinic:\s*async[\s\S]*?assertEligibleForPermanentDelete\(/);
+  assert.match(workspaceSource, /emptyTrash:\s*async[\s\S]*?isEligibleForPermanentDelete\(/);
+  assert.match(workspaceSource, /permanentlyDeleteStaff:\s*async[\s\S]*?assertEligibleForPermanentDelete\(/);
+  assert.match(workspaceSource, /permanentlyDeletePatient:\s*async[\s\S]*?assertEligibleForPermanentDelete\(/);
+  assert.match(workspaceSource, /permanentlyDeleteBill:\s*async[\s\S]*?assertEligibleForPermanentDelete\(/);
+  assert.match(workspaceSource, /permanentlyDeletePrescription:\s*async[\s\S]*?assertEligibleForPermanentDelete\(/);
+
+  // Prescriptions in Trash (binPrescriptions + soft/restore/permanent delete)
+  assert.match(workspaceSource, /binPrescriptions:\s*Prescription\[\]/);
+  assert.match(workspaceSource, /softDeletePrescription:\s*async/);
+  assert.match(workspaceSource, /restorePrescription:\s*async/);
+  assert.match(workspaceSource, /permanentlyDeletePrescription:\s*async/);
+  assert.match(workspaceSource, /bulkRestorePrescriptions:\s*async/);
+  assert.match(workspaceSource, /bulkPermanentlyDeletePrescriptions:\s*async/);
+  assert.match(workspaceSource, /deletePrescription:\s*async[\s\S]*?user\.role !== "clinic_admin"[\s\S]*?prescription\.soft_deleted/);
+
+  // Trash UI has Prescriptions tab gated to Clinical Admin and disables permanent delete during 10-day hold
+  assert.match(binRouteSource, /<TabsTrigger value="prescriptions"/);
+  assert.match(binRouteSource, /<TabsContent value="prescriptions"/);
+  assert.match(binRouteSource, /disabled=\{!retention\.canPermanentlyDelete\}/);
+  assert.match(binRouteSource, /disabled=\{eligibleClinicsCount === 0\}/);
+  assert.match(binRouteSource, /Clinical Admin only/);
+
+  // SQL migration enforces 10-day hold on permanent deletion RPCs
+  assert.match(holdMigration, /create or replace function public\.permanently_delete_platform_clinic\(p_hospital_id uuid\)/);
+  assert.match(holdMigration, /create or replace function public\.permanently_delete_staff_user\(/);
+  assert.match(holdMigration, /now\(\) - interval '10 days'/);
+  assert.match(holdMigration, /10-Day Hold active:/);
+
+  // Safe error surface preserves 10-Day Hold message
+  assert.equal(
+    toSafeBackendError({
+      code: "42501",
+      message: "10-Day Hold active: record can only be permanently deleted after 10 days (8 day(s) remaining).",
+    }).message,
+    "10-Day Hold active: record can only be permanently deleted after 10 days (8 day(s) remaining).",
+  );
+});

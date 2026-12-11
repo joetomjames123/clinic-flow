@@ -290,8 +290,8 @@ function PatientProfile() {
     try {
       const targetId = rxToDelete.id;
       const rxCode = formatPrescriptionId(targetId, clinicCode);
-      await deletePrescription(targetId);
-      toast.success(`Prescription ${rxCode} deleted`);
+      await deletePrescription(targetId, rxToDelete);
+      toast.success(`Prescription ${rxCode} moved to Trash`);
       setRxToDelete(null);
       if (viewingRx?.id === targetId) setViewingRx(null);
       await prescriptionsPage.refresh();
@@ -1692,18 +1692,18 @@ function PatientProfile() {
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2 text-destructive">
               <Trash2 className="h-5 w-5 text-destructive" />
-              Delete Prescription?
+              Move Prescription to Trash?
             </DialogTitle>
             <DialogDescription className="space-y-2 pt-2 text-left">
               <p>
-                Are you sure you want to delete prescription{" "}
+                Are you sure you want to move prescription{" "}
                 <span className="font-mono font-semibold text-foreground">
                   {rxToDelete ? formatPrescriptionId(rxToDelete.id, clinicCode) : ""}
                 </span>{" "}
-                for patient <span className="font-semibold text-foreground">{patient?.name}</span>?
+                for patient <span className="font-semibold text-foreground">{patient?.name}</span> to Trash?
               </p>
               <p className="text-xs text-muted-foreground">
-                This action permanently deletes the prescription record and cannot be undone.
+                It will remain in Trash under a 10-day hold (and auto-purge after 60 days). Clinical Admins can restore it anytime.
               </p>
             </DialogDescription>
           </DialogHeader>
@@ -1720,7 +1720,7 @@ function PatientProfile() {
               onClick={handleDeleteRx}
               disabled={isDeletingRx}
             >
-              {isDeletingRx ? "Deleting..." : "Delete Prescription"}
+              {isDeletingRx ? "Moving..." : "Move to Trash"}
             </Button>
           </DialogFooter>
         </DialogContent>

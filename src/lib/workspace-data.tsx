@@ -75,6 +75,8 @@ const STORAGE_KEY_SOFT_DELETED_PATIENTS = "cf_soft_deleted_patients";
 const STORAGE_KEY_PERM_DELETED_PATIENTS = "cf_perm_deleted_patients";
 const STORAGE_KEY_SOFT_DELETED_BILLS = "cf_soft_deleted_bills";
 const STORAGE_KEY_PERM_DELETED_BILLS = "cf_perm_deleted_bills";
+const STORAGE_KEY_SOFT_DELETED_PRESCRIPTIONS = "cf_soft_deleted_prescriptions";
+const STORAGE_KEY_PERM_DELETED_PRESCRIPTIONS = "cf_perm_deleted_prescriptions";
 export const STORAGE_KEY_PATIENT_DOCUMENTS = "cf_patient_documents";
 
 export interface PatientDocument {
@@ -146,6 +148,13 @@ export interface StoredSoftDeletedBill {
   deletedBy?: string;
   clinicId?: string;
   bill?: Bill;
+}
+
+export interface StoredSoftDeletedPrescription {
+  deletedAt: string;
+  deletedBy?: string;
+  clinicId?: string;
+  prescription?: Prescription;
 }
 
 export function loadSoftDeletedStaffFromStorage(): Record<string, StoredSoftDeletedStaff> {
@@ -318,6 +327,65 @@ export function savePermDeletedBillsToStorage(ids: string[]): void {
   }
 }
 
+export function loadSoftDeletedPrescriptionsFromStorage(): Record<string, StoredSoftDeletedPrescription> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_SOFT_DELETED_PRESCRIPTIONS);
+    if (!raw) return {};
+    const parsed: Record<string, StoredSoftDeletedPrescription> = JSON.parse(raw);
+    const now = Date.now();
+    const purgedIds: string[] = [];
+    const valid: Record<string, StoredSoftDeletedPrescription> = {};
+    for (const [id, item] of Object.entries(parsed)) {
+      const daysOld = (now - new Date(item.deletedAt).getTime()) / (1000 * 60 * 60 * 24);
+      if (daysOld >= 60) {
+        purgedIds.push(id);
+      } else {
+        valid[id] = item;
+      }
+    }
+    if (purgedIds.length > 0) {
+      saveSoftDeletedPrescriptionsToStorage(valid);
+      const perm = new Set(loadPermDeletedPrescriptionsFromStorage());
+      purgedIds.forEach((id) => perm.add(id));
+      savePermDeletedPrescriptionsToStorage(Array.from(perm));
+    }
+    return valid;
+  } catch {
+    return {};
+  }
+}
+
+export function saveSoftDeletedPrescriptionsToStorage(
+  data: Record<string, StoredSoftDeletedPrescription>,
+): void {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.setItem(STORAGE_KEY_SOFT_DELETED_PRESCRIPTIONS, JSON.stringify(data));
+  } catch {
+    // Ignore quota or disabled storage
+  }
+}
+
+export function loadPermDeletedPrescriptionsFromStorage(): string[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_PERM_DELETED_PRESCRIPTIONS);
+    return raw ? JSON.parse(raw) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function savePermDeletedPrescriptionsToStorage(ids: string[]): void {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.setItem(STORAGE_KEY_PERM_DELETED_PRESCRIPTIONS, JSON.stringify(ids));
+  } catch {
+    // Ignore quota or disabled storage
+  }
+}
+
 import {
   STORAGE_KEY_INVOICE_NOTES,
   loadInvoiceNotesFromStorage,
@@ -456,6 +524,8 @@ export type Prescription = {
   notes: string | undefined;
   followUp: string | undefined;
   medicines: { name: string; dosage: string; frequency: string; duration: string; unitPrice?: number }[];
+  deletedAt?: string;
+  deletedBy?: string;
 };
 export type LabReport = {
   id: string;
@@ -955,6 +1025,12 @@ type Command =
   | { type: "bill.bulk_soft_deleted"; billIds: string[]; actor: AuthUser }
   | { type: "bill.bulk_restored"; billIds: string[]; actor: AuthUser }
   | { type: "bill.bulk_permanently_deleted"; billIds: string[]; actor: AuthUser }
+  | { type: "prescription.soft_deleted"; prescriptionId: string; actor: AuthUser; snapshot?: Prescription }
+  | { type: "prescription.restored"; prescriptionId: string; actor: AuthUser }
+  | { type: "prescription.permanently_deleted"; prescriptionId: string; actor: AuthUser }
+  | { type: "prescription.bulk_soft_deleted"; prescriptionIds: string[]; actor: AuthUser }
+  | { type: "prescription.bulk_restored"; prescriptionIds: string[]; actor: AuthUser }
+  | { type: "prescription.bulk_permanently_deleted"; prescriptionIds: string[]; actor: AuthUser }
   | { type: "patient.updated"; value: Patient; actor: AuthUser }
   | {
       type: "staff.updated";
@@ -1628,13 +1704,21 @@ function reducer(state: WorkspaceSnapshot, command: Command): WorkspaceSnapshot 
         return a;
       });
 
-      const syncedPrescriptions = (command.value.prescriptions || []).map((pr) => {
-        const newName = (pr.doctorId ? doctorIdToNameMap.get(pr.doctorId) : null) || doctorOldNameToNewMap.get(pr.doctor);
-        if (newName && newName !== pr.doctor) {
-          return { ...pr, doctor: newName };
-        }
-        return pr;
-      });
+      const storedSoftPrescriptions = loadSoftDeletedPrescriptionsFromStorage();
+      const storedPermPrescriptions = new Set(loadPermDeletedPrescriptionsFromStorage());
+
+      const syncedPrescriptions = (command.value.prescriptions || [])
+        .filter((pr) => !storedPermPrescriptions.has(pr.id))
+        .map((pr) => {
+          const newName = (pr.doctorId ? doctorIdToNameMap.get(pr.doctorId) : null) || doctorOldNameToNewMap.get(pr.doctor);
+          const softRxInfo = storedSoftPrescriptions[pr.id];
+          return {
+            ...pr,
+            doctor: newName && newName !== pr.doctor ? newName : pr.doctor,
+            deletedAt: pr.deletedAt || softRxInfo?.deletedAt,
+            deletedBy: pr.deletedBy || (softRxInfo ? softRxInfo.deletedBy || "Clinical Admin" : undefined),
+          };
+        });
 
       const syncedPatients = updatedPatients.map((p) => {
         const newName = (p.doctorId ? doctorIdToNameMap.get(p.doctorId) : null) || (p.doctor ? doctorOldNameToNewMap.get(p.doctor) : null);
@@ -2666,6 +2750,164 @@ function reducer(state: WorkspaceSnapshot, command: Command): WorkspaceSnapshot 
         `Permanently deleted ${command.billIds.length} bills`,
       );
     }
+    case "prescription.soft_deleted": {
+      const now = new Date().toISOString();
+      const existing = state.prescriptions.find((pr) => pr.id === command.prescriptionId);
+      const base = existing || command.snapshot;
+      const storedSoft = loadSoftDeletedPrescriptionsFromStorage();
+      storedSoft[command.prescriptionId] = {
+        deletedAt: now,
+        deletedBy: command.actor.name,
+        clinicId: base?.clinicId,
+        prescription: base ? { ...base, deletedAt: now, deletedBy: command.actor.name } : undefined,
+      };
+      saveSoftDeletedPrescriptionsToStorage(storedSoft);
+
+      const hasInState = state.prescriptions.some((pr) => pr.id === command.prescriptionId);
+      const nextPrescriptions = hasInState
+        ? state.prescriptions.map((pr) =>
+            pr.id === command.prescriptionId
+              ? { ...pr, deletedAt: now, deletedBy: command.actor.name }
+              : pr,
+          )
+        : command.snapshot
+          ? [{ ...command.snapshot, deletedAt: now, deletedBy: command.actor.name }, ...state.prescriptions]
+          : state.prescriptions;
+
+      return appendAudit(
+        {
+          ...state,
+          prescriptions: nextPrescriptions,
+        },
+        command.actor,
+        `Moved prescription ${command.prescriptionId} to Trash`,
+      );
+    }
+    case "prescription.restored": {
+      const storedSoft = loadSoftDeletedPrescriptionsFromStorage();
+      const restoredSnapshot = storedSoft[command.prescriptionId]?.prescription;
+      delete storedSoft[command.prescriptionId];
+      saveSoftDeletedPrescriptionsToStorage(storedSoft);
+
+      const hasInState = state.prescriptions.some((pr) => pr.id === command.prescriptionId);
+      const nextPrescriptions = hasInState
+        ? state.prescriptions.map((pr) =>
+            pr.id === command.prescriptionId
+              ? { ...pr, deletedAt: undefined, deletedBy: undefined }
+              : pr,
+          )
+        : restoredSnapshot
+          ? [{ ...restoredSnapshot, deletedAt: undefined, deletedBy: undefined }, ...state.prescriptions]
+          : state.prescriptions;
+
+      return appendAudit(
+        {
+          ...state,
+          prescriptions: nextPrescriptions,
+        },
+        command.actor,
+        `Restored prescription ${command.prescriptionId}`,
+      );
+    }
+    case "prescription.permanently_deleted": {
+      const storedSoft = loadSoftDeletedPrescriptionsFromStorage();
+      delete storedSoft[command.prescriptionId];
+      saveSoftDeletedPrescriptionsToStorage(storedSoft);
+
+      const storedPerm = new Set(loadPermDeletedPrescriptionsFromStorage());
+      storedPerm.add(command.prescriptionId);
+      savePermDeletedPrescriptionsToStorage(Array.from(storedPerm));
+
+      return appendAudit(
+        {
+          ...state,
+          prescriptions: state.prescriptions.filter((pr) => pr.id !== command.prescriptionId),
+        },
+        command.actor,
+        `Permanently deleted prescription ${command.prescriptionId}`,
+      );
+    }
+    case "prescription.bulk_soft_deleted": {
+      const idSet = new Set(command.prescriptionIds);
+      const now = new Date().toISOString();
+      const storedSoft = loadSoftDeletedPrescriptionsFromStorage();
+      state.prescriptions.forEach((pr) => {
+        if (idSet.has(pr.id)) {
+          storedSoft[pr.id] = {
+            deletedAt: now,
+            deletedBy: command.actor.name,
+            clinicId: pr.clinicId,
+            prescription: { ...pr, deletedAt: now, deletedBy: command.actor.name },
+          };
+        }
+      });
+      saveSoftDeletedPrescriptionsToStorage(storedSoft);
+
+      return appendAudit(
+        {
+          ...state,
+          prescriptions: state.prescriptions.map((pr) =>
+            idSet.has(pr.id)
+              ? { ...pr, deletedAt: now, deletedBy: command.actor.name }
+              : pr,
+          ),
+        },
+        command.actor,
+        `Moved ${command.prescriptionIds.length} prescriptions to Trash`,
+      );
+    }
+    case "prescription.bulk_restored": {
+      const idSet = new Set(command.prescriptionIds);
+      const storedSoft = loadSoftDeletedPrescriptionsFromStorage();
+      const restoredItems: Prescription[] = [];
+      command.prescriptionIds.forEach((id) => {
+        const snap = storedSoft[id]?.prescription;
+        if (snap && !state.prescriptions.some((pr) => pr.id === id)) {
+          restoredItems.push({ ...snap, deletedAt: undefined, deletedBy: undefined });
+        }
+        delete storedSoft[id];
+      });
+      saveSoftDeletedPrescriptionsToStorage(storedSoft);
+
+      return appendAudit(
+        {
+          ...state,
+          prescriptions: [
+            ...restoredItems,
+            ...state.prescriptions.map((pr) =>
+              idSet.has(pr.id)
+                ? { ...pr, deletedAt: undefined, deletedBy: undefined }
+                : pr,
+            ),
+          ],
+        },
+        command.actor,
+        `Restored ${command.prescriptionIds.length} prescriptions`,
+      );
+    }
+    case "prescription.bulk_permanently_deleted": {
+      const idSet = new Set(command.prescriptionIds);
+      const storedSoft = loadSoftDeletedPrescriptionsFromStorage();
+      command.prescriptionIds.forEach((id) => {
+        delete storedSoft[id];
+      });
+      saveSoftDeletedPrescriptionsToStorage(storedSoft);
+
+      const storedPerm = new Set(loadPermDeletedPrescriptionsFromStorage());
+      command.prescriptionIds.forEach((id) => {
+        storedPerm.add(id);
+      });
+      savePermDeletedPrescriptionsToStorage(Array.from(storedPerm));
+
+      return appendAudit(
+        {
+          ...state,
+          prescriptions: state.prescriptions.filter((pr) => !idSet.has(pr.id)),
+        },
+        command.actor,
+        `Permanently deleted ${command.prescriptionIds.length} prescriptions`,
+      );
+    }
   }
 }
 
@@ -2689,6 +2931,7 @@ interface WorkspaceData {
   binStaffMembers: StaffMember[];
   binPatients: Patient[];
   binBills: Bill[];
+  binPrescriptions: Prescription[];
   facilities: Facility[];
   refresh: () => Promise<void>;
   searchPatients: (input?: PatientSearch) => Promise<PatientPage>;
@@ -2734,6 +2977,12 @@ interface WorkspaceData {
   bulkRestoreBills: (billIds: string[]) => Promise<void>;
   permanentlyDeleteBill: (billId: string) => Promise<void>;
   bulkPermanentlyDeleteBills: (billIds: string[]) => Promise<void>;
+  softDeletePrescription: (prescriptionId: string, snapshot?: Prescription) => Promise<void>;
+  bulkSoftDeletePrescriptions: (prescriptionIds: string[]) => Promise<void>;
+  restorePrescription: (prescriptionId: string) => Promise<void>;
+  bulkRestorePrescriptions: (prescriptionIds: string[]) => Promise<void>;
+  permanentlyDeletePrescription: (prescriptionId: string) => Promise<void>;
+  bulkPermanentlyDeletePrescriptions: (prescriptionIds: string[]) => Promise<void>;
   resetUserPassword: (email: string, newPassword: string) => Promise<void>;
   resendStaffInvitation: (userId: string) => Promise<{ data: StaffMember; setupUrl: string; emailSent?: boolean; emailId?: string; emailError?: string } | void>;
   createPatient: (input: PatientInput) => Promise<Patient>;
@@ -2756,7 +3005,7 @@ interface WorkspaceData {
   createAppointment: (input: AppointmentInput) => Promise<Appointment>;
   updateAppointment: (appointment: Appointment) => Promise<Appointment>;
   savePrescription: (input: PrescriptionInput) => Promise<Prescription>;
-  deletePrescription: (id: string) => Promise<void>;
+  deletePrescription: (id: string, snapshot?: Prescription) => Promise<void>;
   saveLabReports: (reports: Omit<LabReport, "clinicId">[]) => Promise<LabReport[]>;
   createBill: (input: BillInput) => Promise<Bill>;
   updateBill: (bill: Bill) => Promise<Bill>;
@@ -2806,6 +3055,15 @@ export function getTrashRetentionStatus(deletedAt?: string) {
     canPermanentlyDelete,
     message: `${daysUntilEligible} of 10 days before permanent deletion`,
   };
+}
+
+function assertEligibleForPermanentDelete(deletedAt?: string, itemLabel = "item"): void {
+  const status = getTrashRetentionStatus(deletedAt);
+  if (!status.canPermanentlyDelete) {
+    throw new Error(
+      `10-Day Hold active: ${itemLabel} cannot be permanently deleted until ${status.daysUntilEligible} more day${status.daysUntilEligible === 1 ? "" : "s"} pass in Trash`,
+    );
+  }
 }
 
 export function isPatientTreated(
@@ -3065,9 +3323,10 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
     const appointments = user?.role === "doctor"
       ? clinicAppointments.filter(appointment => appointment.doctor === user.name)
       : clinicAppointments;
+    const activeClinicPrescriptions = clinicPrescriptions.filter((prescription) => !prescription.deletedAt);
     const prescriptions = user?.role === "doctor"
-      ? clinicPrescriptions.filter(prescription => prescription.doctor === user.name)
-      : clinicPrescriptions;
+      ? activeClinicPrescriptions.filter(prescription => prescription.doctor === user.name)
+      : activeClinicPrescriptions;
 
     const validClinicIds = new Set(state.clinics.map((c) => c.id));
     const clinicAssigned = <T extends { clinicId: string | null }>(items: T[]) =>
@@ -3335,6 +3594,33 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
             );
           })()
         : [],
+      binPrescriptions: user && (user.role === "clinic_admin" || user.role === "super_admin")
+        ? (() => {
+            const storedSoft = loadSoftDeletedPrescriptionsFromStorage();
+            const storedPerm = new Set(loadPermDeletedPrescriptionsFromStorage());
+            const pool = isSuperAdmin ? state.prescriptions : clinicScope(state.prescriptions);
+            const rxMap = new Map<string, Prescription>();
+            pool.forEach((pr) => {
+              if (pr.deletedAt && !storedPerm.has(pr.id)) {
+                rxMap.set(pr.id, pr);
+              }
+            });
+            for (const [id, item] of Object.entries(storedSoft)) {
+              if (storedPerm.has(id)) continue;
+              if (item.prescription) {
+                const targetClinicId = item.prescription.clinicId || item.clinicId;
+                if (isSuperAdmin || !targetClinicId || !clinicId || targetClinicId === clinicId) {
+                  if (!rxMap.has(id)) {
+                    rxMap.set(id, item.prescription);
+                  }
+                }
+              }
+            }
+            return Array.from(rxMap.values()).filter((pr) =>
+              Boolean(pr.deletedAt) && isWithinRetentionPeriod(pr.deletedAt!, 60),
+            );
+          })()
+        : [],
       facilities: user && hasPermission(user.role, "facilities.manage")
         ? clinicScope(state.facilities)
         : [],
@@ -3427,10 +3713,28 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
         if (!user || !hasPermission(user.role, "prescriptions.read")) {
           return localRecordPage([], input);
         }
-        if (repository) return repository.listPrescriptions(input);
+        const softDeletedPrescriptions = loadSoftDeletedPrescriptionsFromStorage();
+        const permDeletedPrescriptions = new Set(loadPermDeletedPrescriptionsFromStorage());
+
+        if (repository) {
+          const result = await repository.listPrescriptions(input);
+          const filteredRows = result.rows.filter(
+            (pr) => !pr.deletedAt && !softDeletedPrescriptions[pr.id] && !permDeletedPrescriptions.has(pr.id),
+          );
+          return {
+            ...result,
+            rows: filteredRows,
+            total: Math.max(0, result.total - (result.rows.length - filteredRows.length)),
+          };
+        }
         return localRecordPage(
           prescriptions
-            .filter((item) => !input.patientId || item.patientId === input.patientId)
+            .filter(
+              (item) =>
+                !softDeletedPrescriptions[item.id] &&
+                !permDeletedPrescriptions.has(item.id) &&
+                (!input.patientId || item.patientId === input.patientId),
+            )
             .slice()
             .sort((a, b) => (b.date || "").localeCompare(a.date || "") || b.id.localeCompare(a.id)),
           input,
@@ -3716,6 +4020,8 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
       },
       permanentlyDeleteClinic: async (id) => {
         const actor = requireUser(user, "platform.clinics.manage");
+        const target = state.clinics.find((c) => c.id === id);
+        assertEligibleForPermanentDelete(target?.deletedAt, "clinic");
         dispatch({ type: "clinic.permanently_deleted", id, actor });
         if (repository) {
           await repository.permanentlyDeleteClinic(id);
@@ -3725,6 +4031,10 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
       bulkPermanentlyDeleteClinics: async (ids) => {
         const actor = requireUser(user, "platform.clinics.manage");
         if (!ids.length) return;
+        for (const id of ids) {
+          const target = state.clinics.find((c) => c.id === id);
+          assertEligibleForPermanentDelete(target?.deletedAt, "clinic");
+        }
         dispatch({ type: "clinic.bulk_permanently_deleted", ids, actor });
         if (repository) {
           if (repository.bulkPermanentlyDeleteClinics) {
@@ -3737,8 +4047,14 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
       },
       emptyTrash: async () => {
         const actor = requireUser(user, "platform.clinics.manage");
-        const trashIds = state.clinics.filter((c) => Boolean(c.deletedAt)).map((c) => c.id);
-        if (!trashIds.length) return;
+        const trashClinics = state.clinics.filter((c) => Boolean(c.deletedAt));
+        if (!trashClinics.length) return;
+        const trashIds = trashClinics
+          .filter((c) => isEligibleForPermanentDelete(c.deletedAt, 10))
+          .map((c) => c.id);
+        if (!trashIds.length) {
+          throw new Error("10-Day Hold active: clinics must remain in Trash for at least 10 days before permanent deletion");
+        }
         dispatch({ type: "clinic.bulk_permanently_deleted", ids: trashIds, actor });
         if (repository) {
           if (repository.bulkPermanentlyDeleteClinics) {
@@ -4056,6 +4372,13 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
         ) {
           throw new Error("You can only manage users within your clinic");
         }
+        const storedSoft = loadSoftDeletedStaffFromStorage();
+        const staffDeletedAt =
+          target?.deletedAt ??
+          (target ? storedSoft[getStaffMemberKey(target)]?.deletedAt : undefined) ??
+          storedSoft[targetSpec.userId]?.deletedAt ??
+          (targetClinicId ? state.clinics.find((c) => c.id === targetClinicId)?.deletedAt : undefined);
+        assertEligibleForPermanentDelete(staffDeletedAt, "user");
 
         if (repository?.permanentlyDeleteStaffRole) {
           await repository.permanentlyDeleteStaffRole(targetSpec);
@@ -4138,7 +4461,7 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
       },
       bulkPermanentlyDeleteStaff: async (items: Array<string | StaffRoleTarget>) => {
         const actor = requireUser(user, "people.manage");
-        const { targets } = resolveStaffTargets(state, items);
+        const { targets, members } = resolveStaffTargets(state, items);
         const filteredTargets = targets.filter((t) => {
           if (actor.role === "super_admin") return true;
           if (t.role === "super_admin") return false;
@@ -4146,6 +4469,20 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
           return !targetClinicId || !actor.clinicId || targetClinicId === actor.clinicId;
         });
         if (!filteredTargets.length) return;
+        const storedSoft = loadSoftDeletedStaffFromStorage();
+        for (const targetSpec of filteredTargets) {
+          const matchedMember = members.find((m) =>
+            m.id === targetSpec.userId &&
+            (!targetSpec.role || m.role === targetSpec.role),
+          );
+          const targetClinicId = matchedMember?.clinicId ?? matchedMember?.previousClinicId ?? targetSpec.clinicId ?? targetSpec.previousClinicId;
+          const staffDeletedAt =
+            matchedMember?.deletedAt ??
+            (matchedMember ? storedSoft[getStaffMemberKey(matchedMember)]?.deletedAt : undefined) ??
+            storedSoft[targetSpec.userId]?.deletedAt ??
+            (targetClinicId ? state.clinics.find((c) => c.id === targetClinicId)?.deletedAt : undefined);
+          assertEligibleForPermanentDelete(staffDeletedAt, "user");
+        }
 
         if (repository?.bulkPermanentlyDeleteStaffRoles) {
           await repository.bulkPermanentlyDeleteStaffRoles(filteredTargets);
@@ -4250,6 +4587,11 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
         ) {
           throw new Error("You can only manage patients within your clinic");
         }
+        const storedSoftPatients = loadSoftDeletedPatientsFromStorage();
+        assertEligibleForPermanentDelete(
+          target?.deletedAt ?? storedSoftPatients[patientId]?.deletedAt,
+          "patient",
+        );
 
         dispatch({ type: "patient.permanently_deleted", patientId, actor });
         await refresh().catch(() => undefined);
@@ -4266,6 +4608,14 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
           return !target || !target.clinicId || !actor.clinicId || target.clinicId === actor.clinicId;
         });
         if (!filteredIds.length) return;
+        const storedSoftPatients = loadSoftDeletedPatientsFromStorage();
+        for (const id of filteredIds) {
+          const target = state.patients.find((p) => p.id === id);
+          assertEligibleForPermanentDelete(
+            target?.deletedAt ?? storedSoftPatients[id]?.deletedAt,
+            "patient",
+          );
+        }
 
         dispatch({ type: "patient.bulk_permanently_deleted", patientIds: filteredIds, actor });
         await refresh().catch(() => undefined);
@@ -4354,6 +4704,11 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
         ) {
           throw new Error("You can only manage bills within your clinic");
         }
+        const storedSoftBills = loadSoftDeletedBillsFromStorage();
+        assertEligibleForPermanentDelete(
+          target?.deletedAt ?? storedSoftBills[billId]?.deletedAt,
+          "bill",
+        );
 
         dispatch({ type: "bill.permanently_deleted", billId, actor });
         await refresh().catch(() => undefined);
@@ -4370,8 +4725,123 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
           return !target || !target.clinicId || !actor.clinicId || target.clinicId === actor.clinicId;
         });
         if (!filteredIds.length) return;
+        const storedSoftBills = loadSoftDeletedBillsFromStorage();
+        for (const id of filteredIds) {
+          const target = state.bills.find((b) => b.id === id);
+          assertEligibleForPermanentDelete(
+            target?.deletedAt ?? storedSoftBills[id]?.deletedAt,
+            "bill",
+          );
+        }
 
         dispatch({ type: "bill.bulk_permanently_deleted", billIds: filteredIds, actor });
+        await refresh().catch(() => undefined);
+      },
+      softDeletePrescription: async (prescriptionId: string, snapshot?: Prescription) => {
+        if (!user || user.role !== "clinic_admin") {
+          throw new Error("Clinical admin permission is required");
+        }
+        const actor = user;
+        const target = state.prescriptions.find((pr) => pr.id === prescriptionId) ?? snapshot;
+        if (target?.clinicId && actor.clinicId && target.clinicId !== actor.clinicId) {
+          throw new Error("You can only manage prescriptions within your clinic");
+        }
+        dispatch({ type: "prescription.soft_deleted", prescriptionId, actor, snapshot: target });
+        await refresh().catch(() => undefined);
+      },
+      bulkSoftDeletePrescriptions: async (prescriptionIds: string[]) => {
+        if (!user || user.role !== "clinic_admin") {
+          throw new Error("Clinical admin permission is required");
+        }
+        const actor = user;
+        const filteredIds = prescriptionIds.filter((id) => {
+          const target = state.prescriptions.find((pr) => pr.id === id);
+          return !target || !target.clinicId || !actor.clinicId || target.clinicId === actor.clinicId;
+        });
+        if (!filteredIds.length) return;
+        dispatch({ type: "prescription.bulk_soft_deleted", prescriptionIds: filteredIds, actor });
+        await refresh().catch(() => undefined);
+      },
+      restorePrescription: async (prescriptionId: string) => {
+        if (!user || user.role !== "clinic_admin") {
+          throw new Error("Clinical admin permission is required");
+        }
+        const actor = user;
+        const storedSoft = loadSoftDeletedPrescriptionsFromStorage();
+        const target =
+          state.prescriptions.find((pr) => pr.id === prescriptionId) ??
+          storedSoft[prescriptionId]?.prescription;
+        if (target?.clinicId && actor.clinicId && target.clinicId !== actor.clinicId) {
+          throw new Error("You can only manage prescriptions within your clinic");
+        }
+        dispatch({ type: "prescription.restored", prescriptionId, actor });
+        await refresh().catch(() => undefined);
+      },
+      bulkRestorePrescriptions: async (prescriptionIds: string[]) => {
+        if (!user || user.role !== "clinic_admin") {
+          throw new Error("Clinical admin permission is required");
+        }
+        const actor = user;
+        const storedSoft = loadSoftDeletedPrescriptionsFromStorage();
+        const filteredIds = prescriptionIds.filter((id) => {
+          const target =
+            state.prescriptions.find((pr) => pr.id === id) ?? storedSoft[id]?.prescription;
+          return !target || !target.clinicId || !actor.clinicId || target.clinicId === actor.clinicId;
+        });
+        if (!filteredIds.length) return;
+        dispatch({ type: "prescription.bulk_restored", prescriptionIds: filteredIds, actor });
+        await refresh().catch(() => undefined);
+      },
+      permanentlyDeletePrescription: async (prescriptionId: string) => {
+        if (!user || user.role !== "clinic_admin") {
+          throw new Error("Clinical admin permission is required");
+        }
+        const actor = user;
+        const storedSoft = loadSoftDeletedPrescriptionsFromStorage();
+        const target =
+          state.prescriptions.find((pr) => pr.id === prescriptionId) ??
+          storedSoft[prescriptionId]?.prescription;
+        if (target?.clinicId && actor.clinicId && target.clinicId !== actor.clinicId) {
+          throw new Error("You can only manage prescriptions within your clinic");
+        }
+        assertEligibleForPermanentDelete(
+          target?.deletedAt ?? storedSoft[prescriptionId]?.deletedAt,
+          "prescription",
+        );
+        if (repository?.deletePrescription) {
+          await repository.deletePrescription(prescriptionId);
+        }
+        dispatch({ type: "prescription.permanently_deleted", prescriptionId, actor });
+        await refresh().catch(() => undefined);
+      },
+      bulkPermanentlyDeletePrescriptions: async (prescriptionIds: string[]) => {
+        if (!user || user.role !== "clinic_admin") {
+          throw new Error("Clinical admin permission is required");
+        }
+        const actor = user;
+        const storedSoft = loadSoftDeletedPrescriptionsFromStorage();
+        const filteredIds = prescriptionIds.filter((id) => {
+          const target =
+            state.prescriptions.find((pr) => pr.id === id) ?? storedSoft[id]?.prescription;
+          return !target || !target.clinicId || !actor.clinicId || target.clinicId === actor.clinicId;
+        });
+        if (!filteredIds.length) return;
+        for (const id of filteredIds) {
+          const target =
+            state.prescriptions.find((pr) => pr.id === id) ?? storedSoft[id]?.prescription;
+          assertEligibleForPermanentDelete(
+            target?.deletedAt ?? storedSoft[id]?.deletedAt,
+            "prescription",
+          );
+        }
+        if (repository?.deletePrescription) {
+          await Promise.all(filteredIds.map((id) => repository.deletePrescription!(id)));
+        }
+        dispatch({
+          type: "prescription.bulk_permanently_deleted",
+          prescriptionIds: filteredIds,
+          actor,
+        });
         await refresh().catch(() => undefined);
       },
       resetUserPassword: async (email: string, newPassword: string) => {
@@ -4760,21 +5230,16 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
         dispatch({ type: "prescription.saved", value: prescription, actor });
         return prescription;
       },
-      deletePrescription: async (id) => {
+      deletePrescription: async (id, snapshot?: Prescription) => {
         if (!user || user.role !== "clinic_admin") {
           throw new Error("Clinical admin permission is required");
         }
-        if (repository?.deletePrescription) {
-          await repository.deletePrescription(id);
-          await refresh();
-          return;
+        const target = state.prescriptions.find(item => item.id === id) ?? snapshot;
+        if (target?.clinicId && user.clinicId && target.clinicId !== user.clinicId) {
+          throw new Error("You can only manage prescriptions within your clinic");
         }
-        const tenantId = requireClinic(user);
-        const target = state.prescriptions.find(item => item.id === id && item.clinicId === tenantId);
-        if (!target) {
-          throw new Error("Prescription not found");
-        }
-        dispatch({ type: "prescription.deleted", id, actor: user });
+        dispatch({ type: "prescription.soft_deleted", prescriptionId: id, actor: user, snapshot: target });
+        await refresh().catch(() => undefined);
       },
       saveLabReports: async (reports) => {
         const actor = requireUser(user, "labs.write");

@@ -13,13 +13,21 @@ import {
   type StaffMember,
   type Patient,
   type Bill,
+  type Prescription,
   getStaffMemberKey,
   getTrashRetentionStatus,
   isEligibleForPermanentDelete,
   resolveSelectedStaffTargets,
   toggleStaffSelectionKey,
 } from "@/lib/workspace-data";
-import { resolveClinicCode, formatClinicEntityId, formatPatientId, formatInvoiceId } from "@/lib/prescription-fields";
+import {
+  resolveClinicCode,
+  formatClinicEntityId,
+  formatPatientId,
+  formatInvoiceId,
+  formatPrescriptionId,
+  resolvePrescriptionDetails,
+} from "@/lib/prescription-fields";
 import {
   Trash2,
   RotateCcw,
@@ -31,6 +39,7 @@ import {
   Users,
   UsersRound,
   Receipt,
+  FileText,
   Info,
   Lock,
   Clock,
@@ -79,6 +88,11 @@ function TrashBinPage() {
     permanentlyDeleteBill,
     bulkRestoreBills,
     bulkPermanentlyDeleteBills,
+    binPrescriptions,
+    restorePrescription,
+    permanentlyDeletePrescription,
+    bulkRestorePrescriptions,
+    bulkPermanentlyDeletePrescriptions,
   } = useWorkspaceData();
 
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -93,6 +107,9 @@ function TrashBinPage() {
   const [deletePatientTarget, setDeletePatientTarget] = useState<Patient | null>(null);
   const [restoreBillTarget, setRestoreBillTarget] = useState<Bill | null>(null);
   const [deleteBillTarget, setDeleteBillTarget] = useState<Bill | null>(null);
+  const [selectedPrescriptionIds, setSelectedPrescriptionIds] = useState<Set<string>>(new Set());
+  const [restorePrescriptionTarget, setRestorePrescriptionTarget] = useState<Prescription | null>(null);
+  const [deletePrescriptionTarget, setDeletePrescriptionTarget] = useState<Prescription | null>(null);
 
   const [showEmptyTrashDialog, setShowEmptyTrashDialog] = useState(false);
   const [showBulkDeleteDialog, setShowBulkDeleteDialog] = useState(false);
@@ -103,6 +120,8 @@ function TrashBinPage() {
   const [showBulkDeletePatientsDialog, setShowBulkDeletePatientsDialog] = useState(false);
   const [showBulkRestoreBillsDialog, setShowBulkRestoreBillsDialog] = useState(false);
   const [showBulkDeleteBillsDialog, setShowBulkDeleteBillsDialog] = useState(false);
+  const [showBulkRestorePrescriptionsDialog, setShowBulkRestorePrescriptionsDialog] = useState(false);
+  const [showBulkDeletePrescriptionsDialog, setShowBulkDeletePrescriptionsDialog] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
 
   const isSuperAdmin = user?.role === "super_admin";
@@ -154,6 +173,78 @@ function TrashBinPage() {
       (b) => !b.clinicId || !user?.clinicId || b.clinicId === user.clinicId
     );
   }, [binBills, isSuperAdmin, user?.clinicId]);
+
+  const visiblePrescriptions = useMemo(() => {
+    if (isSuperAdmin) return binPrescriptions;
+    return binPrescriptions.filter(
+      (rx) => !rx.clinicId || !user?.clinicId || rx.clinicId === user.clinicId
+    );
+  }, [binPrescriptions, isSuperAdmin, user]);
+
+  // 10-Day Hold eligibility counts & selection lock checks
+  const eligibleClinicsCount = useMemo(
+    () => binClinics.filter((c) => isEligibleForPermanentDelete(c.deletedAt)).length,
+    [binClinics]
+  );
+  const selectedLockedClinicsCount = useMemo(
+    () =>
+      binClinics.filter(
+        (c) => selectedIds.has(c.id) && !isEligibleForPermanentDelete(c.deletedAt)
+      ).length,
+    [binClinics, selectedIds]
+  );
+
+  const eligibleStaffCount = useMemo(
+    () => visibleStaffMembers.filter((m) => isEligibleForPermanentDelete(m.deletedAt)).length,
+    [visibleStaffMembers]
+  );
+  const selectedLockedStaffCount = useMemo(
+    () =>
+      visibleStaffMembers.filter(
+        (m) =>
+          selectedUserIds.has(getStaffMemberKey(m)) &&
+          !isEligibleForPermanentDelete(m.deletedAt)
+      ).length,
+    [visibleStaffMembers, selectedUserIds]
+  );
+
+  const eligiblePatientsCount = useMemo(
+    () => visiblePatients.filter((p) => isEligibleForPermanentDelete(p.deletedAt)).length,
+    [visiblePatients]
+  );
+  const selectedLockedPatientsCount = useMemo(
+    () =>
+      visiblePatients.filter(
+        (p) => selectedPatientIds.has(p.id) && !isEligibleForPermanentDelete(p.deletedAt)
+      ).length,
+    [visiblePatients, selectedPatientIds]
+  );
+
+  const eligibleBillsCount = useMemo(
+    () => visibleBills.filter((b) => isEligibleForPermanentDelete(b.deletedAt)).length,
+    [visibleBills]
+  );
+  const selectedLockedBillsCount = useMemo(
+    () =>
+      visibleBills.filter(
+        (b) => selectedBillIds.has(b.id) && !isEligibleForPermanentDelete(b.deletedAt)
+      ).length,
+    [visibleBills, selectedBillIds]
+  );
+
+  const eligiblePrescriptionsCount = useMemo(
+    () =>
+      visiblePrescriptions.filter((rx) => isEligibleForPermanentDelete(rx.deletedAt)).length,
+    [visiblePrescriptions]
+  );
+  const selectedLockedPrescriptionsCount = useMemo(
+    () =>
+      visiblePrescriptions.filter(
+        (rx) =>
+          selectedPrescriptionIds.has(rx.id) && !isEligibleForPermanentDelete(rx.deletedAt)
+      ).length,
+    [visiblePrescriptions, selectedPrescriptionIds]
+  );
 
   if (!canAccessTrash) {
     return (
@@ -563,11 +654,105 @@ function TrashBinPage() {
     }
   };
 
+  // --- Prescription Bin Handlers (Clinical Admin Only) ---
+  const isAllPrescriptionsSelected =
+    visiblePrescriptions.length > 0 &&
+    visiblePrescriptions.every((rx) => selectedPrescriptionIds.has(rx.id));
+
+  const toggleSelectAllPrescriptions = () => {
+    if (isAllPrescriptionsSelected) {
+      setSelectedPrescriptionIds(new Set());
+    } else {
+      setSelectedPrescriptionIds(new Set(visiblePrescriptions.map((rx) => rx.id)));
+    }
+  };
+
+  const toggleSelectPrescription = (id: string) => {
+    setSelectedPrescriptionIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const handleRestorePrescription = async () => {
+    if (!restorePrescriptionTarget || !isClinicAdmin) return;
+    setIsProcessing(true);
+    try {
+      await restorePrescription(restorePrescriptionTarget.id);
+      setSelectedPrescriptionIds((prev) => {
+        const next = new Set(prev);
+        next.delete(restorePrescriptionTarget.id);
+        return next;
+      });
+      const rxClinicCode = resolveClinicCode(restorePrescriptionTarget.clinicId, [...clinics, ...binClinics]);
+      toast.success(`Prescription ${formatPrescriptionId(restorePrescriptionTarget.id, rxClinicCode)} has been restored`);
+      setRestorePrescriptionTarget(null);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Failed to restore prescription");
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  const handlePermanentDeletePrescription = async () => {
+    if (!deletePrescriptionTarget || !isClinicAdmin) return;
+    setIsProcessing(true);
+    try {
+      await permanentlyDeletePrescription(deletePrescriptionTarget.id);
+      setSelectedPrescriptionIds((prev) => {
+        const next = new Set(prev);
+        next.delete(deletePrescriptionTarget.id);
+        return next;
+      });
+      const rxClinicCode = resolveClinicCode(deletePrescriptionTarget.clinicId, [...clinics, ...binClinics]);
+      toast.success(`Prescription ${formatPrescriptionId(deletePrescriptionTarget.id, rxClinicCode)} has been permanently deleted`);
+      setDeletePrescriptionTarget(null);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Failed to permanently delete prescription");
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  const handleBulkRestorePrescriptions = async () => {
+    if (selectedPrescriptionIds.size === 0 || !isClinicAdmin) return;
+    setIsProcessing(true);
+    try {
+      const ids = Array.from(selectedPrescriptionIds);
+      await bulkRestorePrescriptions(ids);
+      toast.success(`Restored ${ids.length} prescription${ids.length === 1 ? "" : "s"} successfully`);
+      setSelectedPrescriptionIds(new Set());
+      setShowBulkRestorePrescriptionsDialog(false);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Failed to restore selected prescriptions");
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  const handleBulkPermanentDeletePrescriptions = async () => {
+    if (selectedPrescriptionIds.size === 0 || !isClinicAdmin) return;
+    setIsProcessing(true);
+    try {
+      const ids = Array.from(selectedPrescriptionIds);
+      await bulkPermanentlyDeletePrescriptions(ids);
+      toast.success(`Permanently deleted ${ids.length} prescription${ids.length === 1 ? "" : "s"}`);
+      setSelectedPrescriptionIds(new Set());
+      setShowBulkDeletePrescriptionsDialog(false);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Failed to delete selected prescriptions");
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
   return (
     <>
       <PageHeader
         title="Trash"
-        description="Manage soft-deleted clinics, users, and patients. Items are protected for 10 days and automatically purged after 60 days."
+        description="Manage soft-deleted clinics, users, patients, bills, and prescriptions. Items are protected for 10 days and automatically purged after 60 days."
         actions={
           <div className="flex items-center gap-2">
             <Button variant="outline" asChild>
@@ -579,10 +764,16 @@ function TrashBinPage() {
               <Button
                 variant="destructive"
                 onClick={() => setShowEmptyTrashDialog(true)}
+                disabled={eligibleClinicsCount === 0}
+                title={
+                  eligibleClinicsCount === 0
+                    ? "All trashed clinics are protected by the 10-Day Hold and cannot be permanently deleted yet."
+                    : `Permanently delete ${eligibleClinicsCount} eligible clinic${eligibleClinicsCount === 1 ? "" : "s"}`
+                }
                 className="gap-1.5"
               >
-                <Trash2 className="h-4 w-4" />
-                Empty Trash ({binClinics.length})
+                {eligibleClinicsCount === 0 ? <Lock className="h-4 w-4" /> : <Trash2 className="h-4 w-4" />}
+                Empty Trash ({eligibleClinicsCount > 0 ? eligibleClinicsCount : `${binClinics.length} locked`})
               </Button>
             )}
           </div>
@@ -614,14 +805,14 @@ function TrashBinPage() {
             <RotateCcw className="h-4 w-4 text-emerald-600 shrink-0 mt-0.5" />
             <div>
               <strong className="text-foreground block font-medium">Immediate Restoration</strong>
-              Restore any clinic, user, or patient back to active operations at any point before deletion.
+              Restore any clinic, user, patient, bill, or prescription back to active operations at any point before deletion.
             </div>
           </div>
         </div>
       </div>
 
       <Tabs defaultValue="clinics" value={currentTab} onValueChange={setCurrentTab} className="w-full space-y-6">
-        <TabsList className={`grid w-full ${isSuperAdmin ? "max-w-xl grid-cols-4" : "max-w-md grid-cols-3"}`}>
+        <TabsList className={`grid w-full ${isSuperAdmin ? "max-w-2xl grid-cols-5" : "max-w-xl grid-cols-4"}`}>
           {isSuperAdmin && (
             <TabsTrigger value="clinics" className="gap-2">
               <Building2 className="h-4 w-4" />
@@ -652,6 +843,13 @@ function TrashBinPage() {
               {visibleBills.length}
             </Badge>
           </TabsTrigger>
+          <TabsTrigger value="prescriptions" className="gap-2">
+            <FileText className="h-4 w-4" />
+            <span>Prescriptions</span>
+            <Badge variant="secondary" className="ml-1 h-5 px-1.5 text-xs">
+              {visiblePrescriptions.length}
+            </Badge>
+          </TabsTrigger>
         </TabsList>
 
         {/* CLINICS TAB */}
@@ -667,9 +865,16 @@ function TrashBinPage() {
                 <Button
                   variant="outline"
                   size="sm"
-                  className="text-destructive hover:bg-destructive/10 hover:text-destructive border-destructive/30"
+                  className="text-destructive hover:bg-destructive/10 hover:text-destructive border-destructive/30 gap-1.5"
+                  disabled={eligibleClinicsCount === 0}
+                  title={
+                    eligibleClinicsCount === 0
+                      ? "10-Day Hold active: all trashed clinics are protected for 10 days before permanent deletion."
+                      : `Permanently delete ${eligibleClinicsCount} eligible clinic${eligibleClinicsCount === 1 ? "" : "s"}`
+                  }
                   onClick={() => setShowEmptyTrashDialog(true)}
                 >
+                  {eligibleClinicsCount === 0 && <Lock className="h-3.5 w-3.5" />}
                   Delete All from Trash
                 </Button>
               )}
@@ -703,9 +908,15 @@ function TrashBinPage() {
                     size="sm"
                     variant="destructive"
                     onClick={() => setShowBulkDeleteDialog(true)}
+                    disabled={isProcessing || selectedLockedClinicsCount > 0}
+                    title={
+                      selectedLockedClinicsCount > 0
+                        ? `10-Day Hold active on ${selectedLockedClinicsCount} selected clinic${selectedLockedClinicsCount === 1 ? "" : "s"}`
+                        : undefined
+                    }
                     className="gap-1.5"
                   >
-                    <Trash2 className="h-3.5 w-3.5" />
+                    {selectedLockedClinicsCount > 0 ? <Lock className="h-3.5 w-3.5" /> : <Trash2 className="h-3.5 w-3.5" />}
                     Delete Selected Permanently ({selectedIds.size})
                   </Button>
                 </div>
@@ -733,7 +944,7 @@ function TrashBinPage() {
                     <TableHead>Clinic ID</TableHead>
                     <TableHead>Deleted Date</TableHead>
                     <TableHead>Deleted By</TableHead>
-                    <TableHead>Auto-Purge In</TableHead>
+                    <TableHead>Deletion Period / Status</TableHead>
                     <TableHead className="text-right">Actions</TableHead>
                   </TableRow>
                 </TableHeader>
@@ -746,7 +957,7 @@ function TrashBinPage() {
                     </TableRow>
                   ) : (
                     binClinics.map((c) => {
-                      const daysRemaining = getDaysRemaining(c.deletedAt);
+                      const retention = getTrashRetentionStatus(c.deletedAt);
                       const deletedFormatted = c.deletedAt
                         ? new Date(c.deletedAt).toLocaleDateString(undefined, {
                             year: "numeric",
@@ -787,12 +998,21 @@ function TrashBinPage() {
                             {c.deletedBy || "Super Admin"}
                           </TableCell>
                           <TableCell>
-                            <Badge
-                              variant={daysRemaining <= 5 ? "destructive" : "outline"}
-                              className="tabular-nums"
-                            >
-                              {daysRemaining} day{daysRemaining === 1 ? "" : "s"} left
-                            </Badge>
+                            <div className="space-y-1">
+                              {!retention.canPermanentlyDelete ? (
+                                <Badge variant="outline" className="border-amber-500/40 text-amber-700 bg-amber-500/10 font-medium text-[11px] gap-1">
+                                  <Lock className="h-3 w-3" />
+                                  10-Day Hold ({retention.daysUntilEligible}d left)
+                                </Badge>
+                              ) : (
+                                <Badge variant="outline" className="border-emerald-500/40 text-emerald-700 bg-emerald-500/10 font-medium text-[11px] gap-1">
+                                  Eligible for permanent deletion
+                                </Badge>
+                              )}
+                              <div className="text-[11px] text-muted-foreground tabular-nums">
+                                Auto-purges in {retention.daysUntilPurge} days
+                              </div>
+                            </div>
                           </TableCell>
                           <TableCell className="text-right">
                             <div className="flex items-center justify-end gap-1.5">
@@ -808,10 +1028,19 @@ function TrashBinPage() {
                               <Button
                                 size="sm"
                                 variant="destructive"
+                                disabled={!retention.canPermanentlyDelete}
                                 onClick={() => setDeleteTarget(c)}
-                                title={`Permanently Delete ${c.name}`}
+                                title={
+                                  retention.canPermanentlyDelete
+                                    ? `Permanently Delete ${c.name}`
+                                    : `10-Day Hold active: ${retention.daysUntilEligible} day(s) left before permanent deletion`
+                                }
                               >
-                                <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+                                {!retention.canPermanentlyDelete ? (
+                                  <Lock className="mr-1.5 h-3.5 w-3.5" />
+                                ) : (
+                                  <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+                                )}
                                 Delete Permanently
                               </Button>
                             </div>
@@ -839,12 +1068,25 @@ function TrashBinPage() {
                 <Button
                   variant="outline"
                   size="sm"
-                  className="text-destructive hover:bg-destructive/10 hover:text-destructive border-destructive/30"
+                  className="text-destructive hover:bg-destructive/10 hover:text-destructive border-destructive/30 gap-1.5"
+                  disabled={eligibleStaffCount === 0}
+                  title={
+                    eligibleStaffCount === 0
+                      ? "10-Day Hold active: all trashed users are protected for 10 days before permanent deletion."
+                      : `Select ${eligibleStaffCount} eligible user${eligibleStaffCount === 1 ? "" : "s"} for permanent deletion`
+                  }
                   onClick={() => {
-                    setSelectedUserIds(new Set(visibleStaffMembers.map((m) => getStaffMemberKey(m))));
+                    setSelectedUserIds(
+                      new Set(
+                        visibleStaffMembers
+                          .filter((m) => isEligibleForPermanentDelete(m.deletedAt))
+                          .map((m) => getStaffMemberKey(m))
+                      )
+                    );
                     setShowBulkDeleteUsersDialog(true);
                   }}
                 >
+                  {eligibleStaffCount === 0 && <Lock className="h-3.5 w-3.5" />}
                   Delete All Users from Trash
                 </Button>
               )}
@@ -880,10 +1122,15 @@ function TrashBinPage() {
                     size="sm"
                     variant="destructive"
                     onClick={() => setShowBulkDeleteUsersDialog(true)}
-                    disabled={isProcessing}
+                    disabled={isProcessing || selectedLockedStaffCount > 0}
+                    title={
+                      selectedLockedStaffCount > 0
+                        ? `10-Day Hold active on ${selectedLockedStaffCount} selected user${selectedLockedStaffCount === 1 ? "" : "s"}`
+                        : undefined
+                    }
                     className="gap-1.5"
                   >
-                    <Trash2 className="h-3.5 w-3.5" />
+                    {selectedLockedStaffCount > 0 ? <Lock className="h-3.5 w-3.5" /> : <Trash2 className="h-3.5 w-3.5" />}
                     Permanently Delete Selected ({selectedUserIds.size})
                   </Button>
                 </div>
@@ -1008,10 +1255,19 @@ function TrashBinPage() {
                               <Button
                                 size="sm"
                                 variant="destructive"
+                                disabled={!retention.canPermanentlyDelete}
                                 onClick={() => setDeleteUserTarget(member)}
-                                title={`Permanently Delete ${member.name}`}
+                                title={
+                                  retention.canPermanentlyDelete
+                                    ? `Permanently Delete ${member.name}`
+                                    : `10-Day Hold active: ${retention.daysUntilEligible} day(s) left before permanent deletion`
+                                }
                               >
-                                <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+                                {!retention.canPermanentlyDelete ? (
+                                  <Lock className="mr-1.5 h-3.5 w-3.5" />
+                                ) : (
+                                  <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+                                )}
                                 Delete Permanently
                               </Button>
                             </div>
@@ -1038,12 +1294,25 @@ function TrashBinPage() {
                 <Button
                   variant="outline"
                   size="sm"
-                  className="text-destructive hover:bg-destructive/10 hover:text-destructive border-destructive/30"
+                  className="text-destructive hover:bg-destructive/10 hover:text-destructive border-destructive/30 gap-1.5"
+                  disabled={eligiblePatientsCount === 0}
+                  title={
+                    eligiblePatientsCount === 0
+                      ? "10-Day Hold active: all trashed patients are protected for 10 days before permanent deletion."
+                      : `Select ${eligiblePatientsCount} eligible patient${eligiblePatientsCount === 1 ? "" : "s"} for permanent deletion`
+                  }
                   onClick={() => {
-                    setSelectedPatientIds(new Set(visiblePatients.map((p) => p.id)));
+                    setSelectedPatientIds(
+                      new Set(
+                        visiblePatients
+                          .filter((p) => isEligibleForPermanentDelete(p.deletedAt))
+                          .map((p) => p.id)
+                      )
+                    );
                     setShowBulkDeletePatientsDialog(true);
                   }}
                 >
+                  {eligiblePatientsCount === 0 && <Lock className="h-3.5 w-3.5" />}
                   Delete All Patients from Trash
                 </Button>
               )}
@@ -1079,9 +1348,18 @@ function TrashBinPage() {
                     size="sm"
                     variant="destructive"
                     onClick={() => setShowBulkDeletePatientsDialog(true)}
-                    disabled={isProcessing}
+                    disabled={isProcessing || selectedLockedPatientsCount > 0}
+                    title={
+                      selectedLockedPatientsCount > 0
+                        ? `10-Day Hold active on ${selectedLockedPatientsCount} selected patient${selectedLockedPatientsCount === 1 ? "" : "s"}`
+                        : undefined
+                    }
                   >
-                    <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+                    {selectedLockedPatientsCount > 0 ? (
+                      <Lock className="mr-1.5 h-3.5 w-3.5" />
+                    ) : (
+                      <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+                    )}
                     Permanently Delete Selected ({selectedPatientIds.size})
                   </Button>
                 </div>
@@ -1200,10 +1478,19 @@ function TrashBinPage() {
                               <Button
                                 size="sm"
                                 variant="destructive"
+                                disabled={!retention.canPermanentlyDelete}
                                 onClick={() => setDeletePatientTarget(patient)}
-                                title={`Permanently Delete ${patient.name}`}
+                                title={
+                                  retention.canPermanentlyDelete
+                                    ? `Permanently Delete ${patient.name}`
+                                    : `10-Day Hold active: ${retention.daysUntilEligible} day(s) left before permanent deletion`
+                                }
                               >
-                                <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+                                {!retention.canPermanentlyDelete ? (
+                                  <Lock className="mr-1.5 h-3.5 w-3.5" />
+                                ) : (
+                                  <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+                                )}
                                 Delete Permanently
                               </Button>
                             </div>
@@ -1230,12 +1517,25 @@ function TrashBinPage() {
                 <Button
                   variant="outline"
                   size="sm"
-                  className="text-destructive hover:bg-destructive/10 hover:text-destructive border-destructive/30"
+                  className="text-destructive hover:bg-destructive/10 hover:text-destructive border-destructive/30 gap-1.5"
+                  disabled={eligibleBillsCount === 0}
+                  title={
+                    eligibleBillsCount === 0
+                      ? "10-Day Hold active: all trashed bills are protected for 10 days before permanent deletion."
+                      : `Select ${eligibleBillsCount} eligible bill${eligibleBillsCount === 1 ? "" : "s"} for permanent deletion`
+                  }
                   onClick={() => {
-                    setSelectedBillIds(new Set(visibleBills.map((b) => b.id)));
+                    setSelectedBillIds(
+                      new Set(
+                        visibleBills
+                          .filter((b) => isEligibleForPermanentDelete(b.deletedAt))
+                          .map((b) => b.id)
+                      )
+                    );
                     setShowBulkDeleteBillsDialog(true);
                   }}
                 >
+                  {eligibleBillsCount === 0 && <Lock className="h-3.5 w-3.5" />}
                   Delete All Bills from Trash
                 </Button>
               )}
@@ -1271,9 +1571,18 @@ function TrashBinPage() {
                     size="sm"
                     variant="destructive"
                     onClick={() => setShowBulkDeleteBillsDialog(true)}
-                    disabled={isProcessing}
+                    disabled={isProcessing || selectedLockedBillsCount > 0}
+                    title={
+                      selectedLockedBillsCount > 0
+                        ? `10-Day Hold active on ${selectedLockedBillsCount} selected bill${selectedLockedBillsCount === 1 ? "" : "s"}`
+                        : undefined
+                    }
                   >
-                    <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+                    {selectedLockedBillsCount > 0 ? (
+                      <Lock className="mr-1.5 h-3.5 w-3.5" />
+                    ) : (
+                      <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+                    )}
                     Permanently Delete Selected ({selectedBillIds.size})
                   </Button>
                 </div>
@@ -1386,13 +1695,246 @@ function TrashBinPage() {
                               <Button
                                 size="sm"
                                 variant="destructive"
+                                disabled={!retention.canPermanentlyDelete}
                                 onClick={() => setDeleteBillTarget(bill)}
-                                title={`Permanently Delete invoice ${invoiceCode}`}
+                                title={
+                                  retention.canPermanentlyDelete
+                                    ? `Permanently Delete invoice ${invoiceCode}`
+                                    : `10-Day Hold active: ${retention.daysUntilEligible} day(s) left before permanent deletion`
+                                }
                               >
-                                <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+                                {!retention.canPermanentlyDelete ? (
+                                  <Lock className="mr-1.5 h-3.5 w-3.5" />
+                                ) : (
+                                  <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+                                )}
                                 Delete Permanently
                               </Button>
                             </div>
+                          </TableCell>
+                        </TableRow>
+                      );
+                    })
+                  )}
+                </TableBody>
+              </Table>
+            </div>
+          </div>
+        </TabsContent>
+
+        {/* PRESCRIPTIONS TAB */}
+        <TabsContent value="prescriptions" className="space-y-4">
+          <div className="rounded-2xl border bg-card shadow-soft">
+            <div className="flex items-center justify-between border-b p-4 text-sm font-medium text-muted-foreground">
+              <div className="flex items-center gap-2">
+                <FileText className="h-4 w-4 text-destructive" />
+                <span>{visiblePrescriptions.length} deleted prescription{visiblePrescriptions.length === 1 ? "" : "s"} in Trash</span>
+              </div>
+              {isClinicAdmin && visiblePrescriptions.length > 0 && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="text-destructive hover:bg-destructive/10 hover:text-destructive border-destructive/30 gap-1.5"
+                  disabled={eligiblePrescriptionsCount === 0}
+                  title={
+                    eligiblePrescriptionsCount === 0
+                      ? "10-Day Hold active: all trashed prescriptions are protected for 10 days before permanent deletion."
+                      : `Select ${eligiblePrescriptionsCount} eligible prescription${eligiblePrescriptionsCount === 1 ? "" : "s"} for permanent deletion`
+                  }
+                  onClick={() => {
+                    setSelectedPrescriptionIds(
+                      new Set(
+                        visiblePrescriptions
+                          .filter((rx) => isEligibleForPermanentDelete(rx.deletedAt))
+                          .map((rx) => rx.id)
+                      )
+                    );
+                    setShowBulkDeletePrescriptionsDialog(true);
+                  }}
+                >
+                  {eligiblePrescriptionsCount === 0 && <Lock className="h-3.5 w-3.5" />}
+                  Delete All Prescriptions from Trash
+                </Button>
+              )}
+            </div>
+
+            {/* Bulk Selection Toolbar for Prescriptions */}
+            {isClinicAdmin && selectedPrescriptionIds.size > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b bg-destructive/5 px-4 py-3 text-sm">
+                <div className="flex items-center gap-2 font-medium text-foreground">
+                  <CheckSquare className="h-4 w-4 text-destructive" />
+                  <span>{selectedPrescriptionIds.size} prescription{selectedPrescriptionIds.size === 1 ? "" : "s"} selected in Trash</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setSelectedPrescriptionIds(new Set())}
+                    disabled={isProcessing}
+                  >
+                    Clear selection
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="border-emerald-500/40 text-emerald-700 hover:bg-emerald-50"
+                    onClick={() => setShowBulkRestorePrescriptionsDialog(true)}
+                    disabled={isProcessing}
+                  >
+                    <RotateCcw className="mr-1.5 h-3.5 w-3.5 text-emerald-600" />
+                    Restore Selected ({selectedPrescriptionIds.size})
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="destructive"
+                    onClick={() => setShowBulkDeletePrescriptionsDialog(true)}
+                    disabled={isProcessing || selectedLockedPrescriptionsCount > 0}
+                    title={
+                      selectedLockedPrescriptionsCount > 0
+                        ? `10-Day Hold active on ${selectedLockedPrescriptionsCount} selected prescription${selectedLockedPrescriptionsCount === 1 ? "" : "s"}`
+                        : undefined
+                    }
+                  >
+                    {selectedLockedPrescriptionsCount > 0 ? (
+                      <Lock className="mr-1.5 h-3.5 w-3.5" />
+                    ) : (
+                      <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+                    )}
+                    Permanently Delete Selected ({selectedPrescriptionIds.size})
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            <div className="overflow-x-auto">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    {isClinicAdmin && (
+                      <TableHead className="w-12 text-center">
+                        <input
+                          type="checkbox"
+                          aria-label="Select all deleted prescriptions"
+                          checked={isAllPrescriptionsSelected}
+                          onChange={toggleSelectAllPrescriptions}
+                          disabled={visiblePrescriptions.length === 0}
+                          className="h-4 w-4 rounded border-gray-300 text-primary focus:ring-primary cursor-pointer accent-primary"
+                        />
+                      </TableHead>
+                    )}
+                    <TableHead>Prescription</TableHead>
+                    <TableHead>Patient</TableHead>
+                    <TableHead>Doctor</TableHead>
+                    <TableHead>Diagnosis / Illness</TableHead>
+                    <TableHead>Deleted Date</TableHead>
+                    <TableHead>Deleted By</TableHead>
+                    <TableHead>Deletion Period / Status</TableHead>
+                    <TableHead className="text-right">Actions</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {visiblePrescriptions.length === 0 ? (
+                    <TableRow>
+                      <TableCell colSpan={isClinicAdmin ? 9 : 8} className="h-32 text-center text-muted-foreground">
+                        The Trash is empty. No deleted prescriptions found.
+                      </TableCell>
+                    </TableRow>
+                  ) : (
+                    visiblePrescriptions.map((rx) => {
+                      const deletedFormatted = rx.deletedAt
+                        ? new Date(rx.deletedAt).toLocaleDateString(undefined, {
+                            year: "numeric",
+                            month: "short",
+                            day: "numeric",
+                          })
+                        : "Recently";
+                      const retention = getTrashRetentionStatus(rx.deletedAt);
+                      const rxClinicCode = resolveClinicCode(rx.clinicId, [...clinics, ...binClinics]);
+                      const rxCode = formatPrescriptionId(rx.id, rxClinicCode);
+                      const details = resolvePrescriptionDetails(rx);
+
+                      return (
+                        <TableRow key={rx.id}>
+                          {isClinicAdmin && (
+                            <TableCell className="w-12 text-center">
+                              <input
+                                type="checkbox"
+                                aria-label={`Select prescription ${rxCode}`}
+                                checked={selectedPrescriptionIds.has(rx.id)}
+                                onChange={() => toggleSelectPrescription(rx.id)}
+                                className="h-4 w-4 rounded border-gray-300 text-primary focus:ring-primary cursor-pointer accent-primary"
+                              />
+                            </TableCell>
+                          )}
+                          <TableCell className="font-mono text-xs font-semibold text-primary line-through">
+                            {rxCode}
+                          </TableCell>
+                          <TableCell className="text-sm font-medium">
+                            {rx.patient}
+                          </TableCell>
+                          <TableCell className="text-muted-foreground text-sm">
+                            {rx.doctor}
+                          </TableCell>
+                          <TableCell className="text-muted-foreground text-sm max-w-[200px] truncate">
+                            {details.primaryIllness || rx.diagnosis || "—"}
+                          </TableCell>
+                          <TableCell className="text-muted-foreground tabular-nums text-sm">
+                            {deletedFormatted}
+                          </TableCell>
+                          <TableCell className="text-muted-foreground text-sm">
+                            {rx.deletedBy || "Clinical Admin"}
+                          </TableCell>
+                          <TableCell>
+                            <div className="space-y-1">
+                              {!retention.canPermanentlyDelete ? (
+                                <Badge variant="outline" className="border-amber-500/40 text-amber-700 bg-amber-500/10 font-medium text-[11px] gap-1">
+                                  <Lock className="h-3 w-3" />
+                                  10-Day Hold ({retention.daysUntilEligible}d left)
+                                </Badge>
+                              ) : (
+                                <Badge variant="outline" className="border-emerald-500/40 text-emerald-700 bg-emerald-500/10 font-medium text-[11px] gap-1">
+                                  Eligible for permanent deletion
+                                </Badge>
+                              )}
+                              <div className="text-[11px] text-muted-foreground tabular-nums">
+                                Auto-purges in {retention.daysUntilPurge} days
+                              </div>
+                            </div>
+                          </TableCell>
+                          <TableCell className="text-right">
+                            {isClinicAdmin ? (
+                              <div className="flex items-center justify-end gap-1.5">
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => setRestorePrescriptionTarget(rx)}
+                                  title={`Restore prescription ${rxCode}`}
+                                >
+                                  <RotateCcw className="mr-1.5 h-3.5 w-3.5 text-emerald-600" />
+                                  Restore
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="destructive"
+                                  disabled={!retention.canPermanentlyDelete}
+                                  onClick={() => setDeletePrescriptionTarget(rx)}
+                                  title={
+                                    retention.canPermanentlyDelete
+                                      ? `Permanently Delete prescription ${rxCode}`
+                                      : `10-Day Hold active: ${retention.daysUntilEligible} day(s) left before permanent deletion`
+                                  }
+                                >
+                                  {!retention.canPermanentlyDelete ? (
+                                    <Lock className="mr-1.5 h-3.5 w-3.5" />
+                                  ) : (
+                                    <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+                                  )}
+                                  Delete Permanently
+                                </Button>
+                              </div>
+                            ) : (
+                              <span className="text-xs text-muted-foreground">Clinical Admin only</span>
+                            )}
                           </TableCell>
                         </TableRow>
                       );
@@ -1550,7 +2092,7 @@ function TrashBinPage() {
             </DialogTitle>
             <DialogDescription className="space-y-3 pt-2 text-left">
               <p>
-                This action <strong>cannot be undone</strong>. Permanently delete this record? Are you sure you want to permanently delete <strong>all {binClinics.length} clinics</strong> currently in the Trash?
+                This action <strong>cannot be undone</strong>. Permanently delete <strong>{eligibleClinicsCount} eligible clinic{eligibleClinicsCount === 1 ? "" : "s"}</strong> currently ready for purge? Any clinics still inside the 10-Day Safety Lock remain protected in Trash.
               </p>
               <div className="rounded-xl border border-destructive/30 bg-destructive/10 p-3 text-xs text-destructive space-y-1.5">
                 <div className="flex items-center gap-1.5 font-semibold text-sm text-destructive">
@@ -1579,7 +2121,7 @@ function TrashBinPage() {
             <Button variant="outline" onClick={() => setShowEmptyTrashDialog(false)} disabled={isProcessing}>
               Cancel
             </Button>
-            <Button variant="destructive" onClick={handleEmptyTrash} disabled={isProcessing}>
+            <Button variant="destructive" onClick={handleEmptyTrash} disabled={isProcessing || eligibleClinicsCount === 0}>
               {isProcessing ? "Emptying Trash..." : "Empty Trash & Erase All Users"}
             </Button>
           </DialogFooter>
@@ -1925,6 +2467,133 @@ function TrashBinPage() {
             </Button>
             <Button variant="destructive" onClick={handleBulkPermanentDeleteBills} disabled={isProcessing}>
               {isProcessing ? "Deleting..." : `Permanently Delete ${selectedBillIds.size} Invoices`}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Restore Prescription Confirmation Dialog */}
+      <Dialog open={Boolean(restorePrescriptionTarget)} onOpenChange={(open) => { if (!open) setRestorePrescriptionTarget(null); }}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <RotateCcw className="h-5 w-5 text-emerald-600" /> Restore Prescription
+            </DialogTitle>
+            <DialogDescription className="space-y-2 pt-1 text-left">
+              <p>
+                Are you sure you want to restore prescription{" "}
+                <strong>
+                  {restorePrescriptionTarget
+                    ? formatPrescriptionId(
+                        restorePrescriptionTarget.id,
+                        resolveClinicCode(restorePrescriptionTarget.clinicId, [...clinics, ...binClinics])
+                      )
+                    : ""}
+                </strong>
+                ?
+              </p>
+              {restorePrescriptionTarget && (
+                <div className="rounded-xl border bg-muted/40 p-3 text-xs space-y-1">
+                  <div>Patient: {restorePrescriptionTarget.patient}</div>
+                  <div>Doctor: {restorePrescriptionTarget.doctor}</div>
+                  <div>Date: {restorePrescriptionTarget.date}</div>
+                </div>
+              )}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setRestorePrescriptionTarget(null)} disabled={isProcessing}>
+              Cancel
+            </Button>
+            <Button onClick={handleRestorePrescription} disabled={isProcessing} className="bg-emerald-600 hover:bg-emerald-700">
+              {isProcessing ? "Restoring..." : "Confirm Restore"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Single Permanent Delete Prescription Confirmation Dialog */}
+      <Dialog open={Boolean(deletePrescriptionTarget)} onOpenChange={(open) => { if (!open) setDeletePrescriptionTarget(null); }}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-destructive">
+              <AlertTriangle className="h-5 w-5 text-destructive" /> Permanent Deletion Warning
+            </DialogTitle>
+            <DialogDescription className="space-y-3 pt-2 text-left">
+              <p>
+                This action cannot be undone. Permanently delete this prescription?
+              </p>
+              {deletePrescriptionTarget && (
+                <div className="rounded-xl border border-destructive/30 bg-destructive/10 p-3 text-xs text-destructive space-y-1">
+                  <div className="font-semibold text-sm">
+                    {formatPrescriptionId(
+                      deletePrescriptionTarget.id,
+                      resolveClinicCode(deletePrescriptionTarget.clinicId, [...clinics, ...binClinics])
+                    )}
+                  </div>
+                  <div>Patient: {deletePrescriptionTarget.patient}</div>
+                  <div>Doctor: {deletePrescriptionTarget.doctor}</div>
+                  <div>Date: {deletePrescriptionTarget.date}</div>
+                </div>
+              )}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setDeletePrescriptionTarget(null)} disabled={isProcessing}>
+              Cancel
+            </Button>
+            <Button variant="destructive" onClick={handlePermanentDeletePrescription} disabled={isProcessing}>
+              {isProcessing ? "Deleting..." : "Delete Permanently"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Bulk Restore Prescriptions Dialog */}
+      <Dialog open={showBulkRestorePrescriptionsDialog} onOpenChange={setShowBulkRestorePrescriptionsDialog}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <RotateCcw className="h-5 w-5 text-emerald-600" /> Restore Selected Prescriptions
+            </DialogTitle>
+            <DialogDescription className="pt-2 text-left">
+              Are you sure you want to restore {selectedPrescriptionIds.size} prescription{selectedPrescriptionIds.size === 1 ? "" : "s"}?
+              They will be returned to active patient records and prescription listings.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setShowBulkRestorePrescriptionsDialog(false)} disabled={isProcessing}>
+              Cancel
+            </Button>
+            <Button onClick={handleBulkRestorePrescriptions} disabled={isProcessing} className="bg-emerald-600 hover:bg-emerald-700">
+              {isProcessing ? "Restoring..." : `Restore ${selectedPrescriptionIds.size} Prescriptions`}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Bulk Permanent Delete Prescriptions Dialog */}
+      <Dialog open={showBulkDeletePrescriptionsDialog} onOpenChange={setShowBulkDeletePrescriptionsDialog}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-destructive">
+              <AlertTriangle className="h-5 w-5 text-destructive" /> Permanent Deletion Warning
+            </DialogTitle>
+            <DialogDescription className="pt-2 text-left space-y-2">
+              <p>
+                This action cannot be undone. Permanently delete {selectedPrescriptionIds.size} selected prescription{selectedPrescriptionIds.size === 1 ? "" : "s"}?
+              </p>
+              <p className="text-xs text-muted-foreground">
+                All associated medication items and prescription records will be permanently removed.
+              </p>
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setShowBulkDeletePrescriptionsDialog(false)} disabled={isProcessing}>
+              Cancel
+            </Button>
+            <Button variant="destructive" onClick={handleBulkPermanentDeletePrescriptions} disabled={isProcessing}>
+              {isProcessing ? "Deleting..." : `Permanently Delete ${selectedPrescriptionIds.size} Prescriptions`}
             </Button>
           </DialogFooter>
         </DialogContent>
