@@ -319,8 +319,18 @@ export class SupabaseWorkspaceRepository implements WorkspaceRepository {
       })
       .map((row) => {
         const staffRow =
+          doctorStaffRows.find(
+            (m) =>
+              m.user_id === row.user_id &&
+              m.hospital_id === hospital.id &&
+              m.active !== false &&
+              !m.deleted_at &&
+              m.status !== "Inactive",
+          ) ??
+          doctorStaffRows.find((m) => m.user_id === row.user_id && m.hospital_id === hospital.id) ??
           doctorStaffRows.find((m) => m.user_id === row.user_id && m.active !== false && !m.deleted_at && m.status !== "Inactive") ??
           doctorStaffRows.find((m) => m.user_id === row.user_id) ??
+          staffRows.find((m) => m.user_id === row.user_id && m.hospital_id === hospital.id) ??
           staffRows.find((m) => m.user_id === row.user_id);
         return {
           id: row.user_id,
@@ -584,7 +594,10 @@ export class SupabaseWorkspaceRepository implements WorkspaceRepository {
 
   private async loadDoctorNames() {
     const { data, error } = await this.client.rpc("list_active_doctors_with_counts");
-    throwIfError(error);
+    if (error) {
+      console.warn("Failed to load doctor names:", error);
+      return new Map<string, string>();
+    }
     return new Map(
       ((data ?? []) as Row[]).map((row) => [
         row.user_id as string,

@@ -15,29 +15,39 @@ type BackendErrorLike = {
 const SAFE_MESSAGE_PATTERNS: ReadonlyArray<RegExp> = [
   /^A clinic workspace is required$/,
   /^A hospital must be selected$/,
+  /^An active hospital membership is required$/,
   /^An account or invitation already exists/,
-  /^Appointment not found$/,
+  /^Appointment (?:not found|changed since it was loaded)$/,
+  /^Assigned doctor is not active in this hospital$/,
   /^Cannot delete permanent test accounts$/,
   /^Clinic (?:name|details|admin|workspace|not found|is currently in Trash)/,
   /^ClinicFlow/,
   /^Clinical admin/,
   /^Create an active facility/,
   /^Database update required:/,
+  /^Diagnosis and at least one medicine are required$/,
   /^Doctor is not active/,
   /^Email and full name/,
+  /^Every medicine requires /,
   /^Failed to generate/,
-  /^Invalid (?:clinic|facility|department|invitation redirect)/,
+  /^Idempotency key is already used/,
+  /^Invalid (?:appointment|blood group|clinic|facility|department|idempotency key|invitation redirect|patient sex)/,
   /^Invoice (?:database identifier is missing|not found)/,
+  /^Patient (?:contact details|medical lists) exceed/,
   /^Patient record not found$/,
   /^Platform administrator permission is required$/,
   /^Please enter/,
-  /^Saved record is not visible/,
+  /^Saved (?:record|invoice) is not visible/,
   /^Signed prescriptions are immutable/,
+  /^Test name and structured result are required$/,
   /^The active hospital could not be loaded$/,
+  /^The doctor has no active hospital facility$/,
   /^The invitation service returned an invalid response$/,
   /^Two-step verification is required$/,
   /^Unable to/,
+  /^Updated invoice is not visible/,
   /^Use the payment workflow/,
+  /^Valid patient name and date of birth are required$/,
   /^Version conflict/,
   /^You (?:cannot|do not have permission)/,
 ];
@@ -54,6 +64,7 @@ function classify(error: BackendErrorLike): BackendErrorCode {
     error.status === 409 ||
     error.code === "23505" ||
     error.code === "23P01" ||
+    error.code === "40001" ||
     error.message?.toLowerCase().includes("version conflict")
   ) {
     return "conflict";
@@ -61,20 +72,54 @@ function classify(error: BackendErrorLike): BackendErrorCode {
   if (
     error.status === 400 ||
     error.status === 422 ||
+    error.code === "22001" ||
+    error.code === "22003" ||
     error.code === "22023" ||
-    error.code === "23514"
+    error.code === "22P02" ||
+    error.code === "23502" ||
+    error.code === "23503" ||
+    error.code === "23514" ||
+    error.code === "PGRST102"
   ) {
     return "invalid_request";
   }
-  if (error.status === 404 || error.code === "PGRST116") return "not_found";
+  if (error.status === 404 || error.code === "PGRST116" || error.code === "P0002") return "not_found";
   if (
     error.status === 429 ||
     (error.status != null && error.status >= 500) ||
+    error.code === "PGRST202" ||
+    error.code === "PGRST200" ||
+    error.code === "42883" ||
+    error.code === "42703" ||
+    error.code === "42P01" ||
     error.message?.toLowerCase().includes("failed to fetch")
   ) {
     return "service_unavailable";
   }
   return "unknown";
+}
+
+function specificFallback(error: BackendErrorLike, code: BackendErrorCode): string {
+  switch (error.code) {
+    case "23503":
+      return "A referenced clinic, facility, doctor, patient, or staff assignment could not be verified for the active clinic";
+    case "23502":
+      return "A required field is missing for this operation";
+    case "22P02":
+      return "An invalid record identifier or value was submitted";
+    case "22001":
+      return "One of the entered text values exceeds the maximum allowed length";
+    case "40001":
+      return "This record changed since it was loaded; please refresh and try again";
+    case "PGRST202":
+    case "PGRST200":
+    case "42883":
+    case "42703":
+    case "42P01":
+      return "Database update required: run the 20261211130000 SQL migration in Supabase SQL Editor and retry.";
+    default:
+      return defaultMessage(code);
+  }
 }
 
 function defaultMessage(code: BackendErrorCode) {
@@ -118,6 +163,6 @@ export function toSafeBackendError(error: unknown, fallback?: string) {
   const rawMessage = typeof candidate.message === "string" ? candidate.message.trim() : "";
   const message = rawMessage && isSafeMessage(rawMessage)
     ? rawMessage
-    : fallback || defaultMessage(code);
+    : fallback || specificFallback(candidate, code);
   return new SafeBackendError(code, message);
 }
