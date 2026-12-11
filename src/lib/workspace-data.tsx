@@ -922,6 +922,7 @@ type Command =
   | { type: "appointment.created"; value: Appointment; actor: AuthUser }
   | { type: "appointment.updated"; value: Appointment; actor: AuthUser }
   | { type: "prescription.saved"; value: Prescription; actor: AuthUser }
+  | { type: "prescription.deleted"; id: string; actor: AuthUser }
   | { type: "labs.saved"; values: LabReport[]; actor: AuthUser }
   | { type: "bill.created"; value: Bill; actor: AuthUser }
   | { type: "bill.updated"; value: Bill; actor: AuthUser }
@@ -1926,6 +1927,15 @@ function reducer(state: WorkspaceSnapshot, command: Command): WorkspaceSnapshot 
         `${exists ? "Updated" : "Signed"} prescription ${command.value.id}`,
       );
     }
+    case "prescription.deleted":
+      return appendAudit(
+        {
+          ...state,
+          prescriptions: state.prescriptions.filter(item => item.id !== command.id),
+        },
+        command.actor,
+        `Deleted prescription ${command.id}`,
+      );
     case "labs.saved":
       return appendAudit(
         { ...state, labReports: [...command.values, ...state.labReports.filter(existing => !command.values.some(item => item.id === existing.id))] },
@@ -2746,6 +2756,7 @@ interface WorkspaceData {
   createAppointment: (input: AppointmentInput) => Promise<Appointment>;
   updateAppointment: (appointment: Appointment) => Promise<Appointment>;
   savePrescription: (input: PrescriptionInput) => Promise<Prescription>;
+  deletePrescription: (id: string) => Promise<void>;
   saveLabReports: (reports: Omit<LabReport, "clinicId">[]) => Promise<LabReport[]>;
   createBill: (input: BillInput) => Promise<Bill>;
   updateBill: (bill: Bill) => Promise<Bill>;
@@ -4748,6 +4759,22 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
         };
         dispatch({ type: "prescription.saved", value: prescription, actor });
         return prescription;
+      },
+      deletePrescription: async (id) => {
+        if (!user || user.role !== "clinic_admin") {
+          throw new Error("Clinical admin permission is required");
+        }
+        if (repository?.deletePrescription) {
+          await repository.deletePrescription(id);
+          await refresh();
+          return;
+        }
+        const tenantId = requireClinic(user);
+        const target = state.prescriptions.find(item => item.id === id && item.clinicId === tenantId);
+        if (!target) {
+          throw new Error("Prescription not found");
+        }
+        dispatch({ type: "prescription.deleted", id, actor: user });
       },
       saveLabReports: async (reports) => {
         const actor = requireUser(user, "labs.write");

@@ -95,6 +95,7 @@ function PatientProfile() {
     listBills,
     listDocuments,
     updateBillNotes,
+    deletePrescription,
     softDeletePatient,
     softDeleteBill,
     updatePatient,
@@ -115,6 +116,8 @@ function PatientProfile() {
   const [isDeleting, setIsDeleting] = useState(false);
   const [billToTrash, setBillToTrash] = useState<Bill | null>(null);
   const [isDeletingBill, setIsDeletingBill] = useState(false);
+  const [rxToDelete, setRxToDelete] = useState<Prescription | null>(null);
+  const [isDeletingRx, setIsDeletingRx] = useState(false);
   const [patientDocs, setPatientDocs] = useState<PatientDocument[]>([]);
   const [isUploadingDoc, setIsUploadingDoc] = useState(false);
   const [viewingDoc, setViewingDoc] = useState<PatientDocument | null>(null);
@@ -181,6 +184,7 @@ function PatientProfile() {
   const canCreateBill = Boolean(user && hasPermission(user.role, "billing.write"));
   const canBook = Boolean(user && hasPermission(user.role, "appointments.create"));
   const canDelete = Boolean(user && (user.role === "clinic_admin" || user.role === "super_admin"));
+  const canDeleteRx = user?.role === "clinic_admin";
   const canUseExternalSharing = supabaseConfig.demoMode;
 
   const handleDocumentFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -277,6 +281,24 @@ function PatientProfile() {
       toast.error(cause instanceof Error ? cause.message : "Failed to move bill to Trash");
     } finally {
       setIsDeletingBill(false);
+    }
+  };
+
+  const handleDeleteRx = async () => {
+    if (!rxToDelete || !canDeleteRx) return;
+    setIsDeletingRx(true);
+    try {
+      const targetId = rxToDelete.id;
+      const rxCode = formatPrescriptionId(targetId, clinicCode);
+      await deletePrescription(targetId);
+      toast.success(`Prescription ${rxCode} deleted`);
+      setRxToDelete(null);
+      if (viewingRx?.id === targetId) setViewingRx(null);
+      await prescriptionsPage.refresh();
+    } catch (cause) {
+      toast.error(cause instanceof Error ? cause.message : "Failed to delete prescription");
+    } finally {
+      setIsDeletingRx(false);
     }
   };
 
@@ -667,6 +689,18 @@ function PatientProfile() {
                         {canEditRx && supabaseConfig.demoMode && <Button asChild size="sm" variant="ghost">
                           <Link to="/app/prescriptions/new" search={{ edit: r.id }} aria-label={`Edit ${r.id}`} title={`Edit ${r.id}`}><Edit className="h-3.5 w-3.5" /></Link>
                         </Button>}
+                        {canDeleteRx && (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="text-destructive hover:text-destructive hover:bg-destructive/10"
+                            onClick={() => setRxToDelete(r)}
+                            aria-label={`Delete ${r.id}`}
+                            title={`Delete ${r.id}`}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </Button>
+                        )}
                       </div>
                     </div>
                     <ul className="mt-3 flex flex-wrap gap-1.5">
@@ -1370,6 +1404,16 @@ function PatientProfile() {
                 </div>
 
                 <DialogFooter className="p-4 border-t bg-muted/10 flex items-center justify-end gap-2">
+                  {canDeleteRx && (
+                    <Button
+                      variant="destructive"
+                      size="sm"
+                      onClick={() => setRxToDelete(viewingRx)}
+                    >
+                      <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+                      Delete
+                    </Button>
+                  )}
                   <Button variant="outline" size="sm" onClick={() => printRx(viewingRx)}>
                     <Printer className="mr-1.5 h-3.5 w-3.5" />
                     Print
@@ -1630,6 +1674,53 @@ function PatientProfile() {
               disabled={isDeletingBill}
             >
               {isDeletingBill ? "Moving..." : "Move to Trash"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Confirmation Dialog to Delete Prescription (Clinical Admin only) */}
+      <Dialog
+        open={Boolean(rxToDelete)}
+        onOpenChange={(open) => {
+          if (!open && !isDeletingRx) {
+            setRxToDelete(null);
+          }
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-destructive">
+              <Trash2 className="h-5 w-5 text-destructive" />
+              Delete Prescription?
+            </DialogTitle>
+            <DialogDescription className="space-y-2 pt-2 text-left">
+              <p>
+                Are you sure you want to delete prescription{" "}
+                <span className="font-mono font-semibold text-foreground">
+                  {rxToDelete ? formatPrescriptionId(rxToDelete.id, clinicCode) : ""}
+                </span>{" "}
+                for patient <span className="font-semibold text-foreground">{patient?.name}</span>?
+              </p>
+              <p className="text-xs text-muted-foreground">
+                This action permanently deletes the prescription record and cannot be undone.
+              </p>
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter className="gap-2 sm:justify-end">
+            <Button
+              variant="outline"
+              onClick={() => setRxToDelete(null)}
+              disabled={isDeletingRx}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant="destructive"
+              onClick={handleDeleteRx}
+              disabled={isDeletingRx}
+            >
+              {isDeletingRx ? "Deleting..." : "Delete Prescription"}
             </Button>
           </DialogFooter>
         </DialogContent>

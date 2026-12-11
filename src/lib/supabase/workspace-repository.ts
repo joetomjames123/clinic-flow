@@ -1554,6 +1554,13 @@ export class SupabaseWorkspaceRepository implements WorkspaceRepository {
     return this.reloadAndFind<Prescription>("prescriptions", data as string);
   }
 
+  async deletePrescription(id: string): Promise<void> {
+    const { error } = await this.client.rpc("delete_prescription", {
+      p_prescription_id: id,
+    });
+    throwIfError(error);
+  }
+
   async saveLabReports(reports: Omit<LabReport, "clinicId">[]) {
     const saved: LabReport[] = [];
     for (const report of reports) {

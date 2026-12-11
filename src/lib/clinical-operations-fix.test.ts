@@ -146,3 +146,39 @@ test("prescription page destructures clinics, allows optional medicines, and lea
     "Diagnosis is required",
   );
 });
+
+test("prescription deletion is restricted strictly to clinic_admin across SQL RPC, workspace context, and UI", async () => {
+  const deleteMigration = await readFile(
+    new URL(
+      "../../supabase/migrations/20261211150000_clinic_admin_delete_prescription.sql",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  const workspaceSource = await readFile(
+    new URL("./workspace-data.tsx", import.meta.url),
+    "utf8",
+  );
+  const rxListSource = await readFile(
+    new URL("../routes/app.prescriptions.index.tsx", import.meta.url),
+    "utf8",
+  );
+  const patientProfileSource = await readFile(
+    new URL("../routes/app.patients.$id.tsx", import.meta.url),
+    "utf8",
+  );
+
+  assert.match(deleteMigration, /create or replace function public\.delete_prescription\(p_prescription_id uuid\)/);
+  assert.match(deleteMigration, /v_role_code <> 'clinic_admin'/);
+  assert.match(deleteMigration, /m\.role_code = 'clinic_admin'/);
+  assert.match(deleteMigration, /app\.deleting_prescription_id/);
+  assert.match(deleteMigration, /grant execute on function public\.delete_prescription\(uuid\) to authenticated;/);
+
+  assert.match(workspaceSource, /deletePrescription:\s*async[\s\S]*?user\.role !== "clinic_admin"/);
+  assert.match(rxListSource, /const canDeleteRx = user\?\.role === "clinic_admin";/);
+  assert.match(patientProfileSource, /const canDeleteRx = user\?\.role === "clinic_admin";/);
+  assert.equal(
+    toSafeBackendError({ code: "P0002", message: "Prescription not found" }).message,
+    "Prescription not found",
+  );
+});

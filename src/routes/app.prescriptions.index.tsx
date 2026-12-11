@@ -7,7 +7,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Di
 import { useAuth } from "@/lib/auth";
 import { useWorkspaceData } from "@/lib/workspace-data";
 import { hasPermission } from "@/lib/access-control";
-import { Plus, FileText, Edit, Eye, Send, Printer, Copy } from "lucide-react";
+import { Plus, FileText, Edit, Eye, Send, Printer, Copy, Trash2 } from "lucide-react";
 import { PaginationFooter } from "@/components/data/pagination-footer";
 import { useRecordPage } from "@/lib/use-record-page";
 import { sendWhatsApp } from "@/lib/whatsapp";
@@ -20,7 +20,7 @@ export const Route = createFileRoute("/app/prescriptions/")({ component: Prescri
 
 function PrescriptionsPage() {
   const { user } = useAuth();
-  const { patients, clinics, getPatient, listPrescriptions } = useWorkspaceData();
+  const { patients, clinics, getPatient, listPrescriptions, deletePrescription } = useWorkspaceData();
   const {
     rows,
     total,
@@ -29,11 +29,34 @@ function PrescriptionsPage() {
     setOffset,
     isLoading,
     error,
+    refresh: refreshPrescriptions,
   } = useRecordPage(listPrescriptions);
   const canCreateRx = Boolean(user && hasPermission(user.role, "prescriptions.write"));
   const canEdit = canCreateRx;
+  const canDeleteRx = user?.role === "clinic_admin";
 
   const [viewingRx, setViewingRx] = useState<Prescription | null>(null);
+  const [rxToDelete, setRxToDelete] = useState<Prescription | null>(null);
+  const [isDeletingRx, setIsDeletingRx] = useState(false);
+
+  const handleDeleteRx = async () => {
+    if (!rxToDelete || !canDeleteRx) return;
+    setIsDeletingRx(true);
+    try {
+      const targetId = rxToDelete.id;
+      const clinicCode = resolveClinicCode(rxToDelete.clinicId, clinics, user?.clinicId);
+      const rxCode = formatPrescriptionId(targetId, clinicCode);
+      await deletePrescription(targetId);
+      toast.success(`Prescription ${rxCode} deleted`);
+      setRxToDelete(null);
+      if (viewingRx?.id === targetId) setViewingRx(null);
+      await refreshPrescriptions();
+    } catch (cause) {
+      toast.error(cause instanceof Error ? cause.message : "Failed to delete prescription");
+    } finally {
+      setIsDeletingRx(false);
+    }
+  };
 
   const copyRx = (rx: Prescription) => {
     const clinicCode = resolveClinicCode(rx.clinicId, clinics, user?.clinicId);
@@ -231,6 +254,18 @@ function PrescriptionsPage() {
                           </Link>
                         </Button>
                       )}
+                      {canDeleteRx && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="text-destructive hover:text-destructive hover:bg-destructive/10"
+                          onClick={() => setRxToDelete(r)}
+                          title="Delete prescription"
+                          aria-label={`Delete prescription ${r.id}`}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </Button>
+                      )}
                     </div>
                   </TableCell>
                 </TableRow>
@@ -382,6 +417,16 @@ function PrescriptionsPage() {
               </div>
 
               <DialogFooter className="p-4 border-t bg-muted/10 flex items-center justify-end gap-2">
+                {canDeleteRx && (
+                  <Button
+                    variant="destructive"
+                    size="sm"
+                    onClick={() => setRxToDelete(viewingRx)}
+                  >
+                    <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+                    Delete
+                  </Button>
+                )}
                 <Button variant="outline" size="sm" onClick={() => printRx(viewingRx)}>
                   <Printer className="mr-1.5 h-3.5 w-3.5" />
                   Print
@@ -400,6 +445,52 @@ function PrescriptionsPage() {
               </DialogFooter>
             </>
           )}
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={Boolean(rxToDelete)}
+        onOpenChange={(open) => {
+          if (!open && !isDeletingRx) setRxToDelete(null);
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-destructive">
+              <Trash2 className="h-5 w-5 text-destructive" />
+              Delete Prescription?
+            </DialogTitle>
+            <DialogDescription className="space-y-2 pt-2 text-left">
+              <p>
+                Are you sure you want to delete prescription{" "}
+                <span className="font-mono font-semibold text-foreground">
+                  {rxToDelete
+                    ? formatPrescriptionId(rxToDelete.id, resolveClinicCode(rxToDelete.clinicId, clinics, user?.clinicId))
+                    : ""}
+                </span>{" "}
+                for patient <span className="font-semibold text-foreground">{rxToDelete?.patient}</span>?
+              </p>
+              <p className="text-xs text-muted-foreground">
+                This action permanently deletes the prescription record and cannot be undone.
+              </p>
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter className="gap-2 sm:justify-end">
+            <Button
+              variant="outline"
+              onClick={() => setRxToDelete(null)}
+              disabled={isDeletingRx}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant="destructive"
+              onClick={handleDeleteRx}
+              disabled={isDeletingRx}
+            >
+              {isDeletingRx ? "Deleting..." : "Delete Prescription"}
+            </Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
     </>

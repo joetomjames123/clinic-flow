@@ -72,6 +72,7 @@ export interface WorkspaceRepository {
   createAppointment(input: AppointmentInput): Promise<Appointment>;
   updateAppointment(appointment: Appointment): Promise<Appointment>;
   savePrescription(input: PrescriptionInput): Promise<Prescription>;
+  deletePrescription?(id: string): Promise<void>;
   saveLabReports(reports: Omit<LabReport, "clinicId">[]): Promise<LabReport[]>;
   createBill(input: BillInput): Promise<Bill>;
   updateBill(bill: Bill): Promise<Bill>;

@@ -38,6 +38,7 @@ const SAFE_MESSAGE_PATTERNS: ReadonlyArray<RegExp> = [
   /^Patient record not found$/,
   /^Platform administrator permission is required$/,
   /^Please enter/,
+  /^Prescription not found$/,
   /^Saved (?:record|invoice) is not visible/,
   /^Signed prescriptions are immutable/,
   /^Test name and structured result are required$/,
