@@ -83,23 +83,27 @@ test("safe-error surfaces actionable domain guidance and distinguishes schema/ca
   );
   assert.equal(
     toSafeBackendError({ code: "PGRST202", message: "Could not find the function public.book_appointment in the schema cache" }).message,
-    "Database update required [PGRST202]: database function signature or schema cache is out of date; run the 20261211133000 SQL migration in Supabase SQL Editor and retry.",
+    'Database update required [PGRST202 (missing RPC "public.book_appointment")]: database function signature or schema cache is out of date; run the 20261211143000 SQL migration in Supabase SQL Editor and retry.',
   );
   assert.equal(
     toSafeBackendError({ code: "PGRST200", message: "Could not find a relationship between appointments and patients" }).message,
-    "Database update required [PGRST200]: relationship metadata cache is out of date; run the 20261211133000 SQL migration in Supabase SQL Editor and retry.",
+    "Database update required [PGRST200]: relationship metadata cache is out of date; run the 20261211143000 SQL migration in Supabase SQL Editor and retry.",
   );
   assert.equal(
     toSafeBackendError({ code: "42883", message: "function private.claim_command(text, text) does not exist" }).message,
-    "Database update required [42883]: required database helper function is missing or mismatched; run the 20261211133000 SQL migration in Supabase SQL Editor and retry.",
+    'Database update required [42883 (missing function "private.claim_command")]: required database helper function is missing or mismatched; run the 20261211143000 SQL migration in Supabase SQL Editor and retry.',
   );
   assert.equal(
     toSafeBackendError({ code: "42703", message: 'record "new" has no field "clinician_user_id"' }).message,
-    "Database update required [42703]: database column or trigger field mismatch; run the 20261211133000 SQL migration in Supabase SQL Editor and retry.",
+    'Database update required [42703 (missing trigger field "clinician_user_id")]: database column or trigger field mismatch; run the 20261211143000 SQL migration in Supabase SQL Editor and retry.',
+  );
+  assert.equal(
+    toSafeBackendError({ code: "42703", message: 'column "whatsapp_phone" does not exist' }).message,
+    'Database update required [42703 (missing column "whatsapp_phone")]: database column or trigger field mismatch; run the 20261211143000 SQL migration in Supabase SQL Editor and retry.',
   );
   assert.equal(
     toSafeBackendError({ code: "42P01", message: 'relation "public.idempotency_keys" does not exist' }).message,
-    "Database update required [42P01]: required database object is missing; run the 20261211133000 SQL migration in Supabase SQL Editor and retry.",
+    "Database update required [42P01]: required database object is missing; run the 20261211143000 SQL migration in Supabase SQL Editor and retry.",
   );
   assert.equal(
     toSafeBackendError({ code: "22P02", message: 'invalid input syntax for type uuid: "bad"' }).message,

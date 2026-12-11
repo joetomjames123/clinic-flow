@@ -100,7 +100,25 @@ function classify(error: BackendErrorLike): BackendErrorCode {
   return "unknown";
 }
 
+function extractSafeSchemaDetail(error: BackendErrorLike): string {
+  const msg = typeof error.message === "string" ? error.message.trim() : "";
+  if (!msg) return "";
+  const fieldMatch = msg.match(/record\s+"(?:new|old)"\s+has no field\s+"?([a-z0-9_]+)"?/i);
+  if (fieldMatch?.[1]) return ` (missing trigger field "${fieldMatch[1]}")`;
+  const colMatch = msg.match(/column\s+"?([a-z0-9_.]+)"?\s+does not exist/i);
+  if (colMatch?.[1]) {
+    const colName = colMatch[1].includes(".") ? colMatch[1].split(".").pop() : colMatch[1];
+    if (colName) return ` (missing column "${colName}")`;
+  }
+  const fnMatch = msg.match(/function\s+([a-z0-9_.]+)\s*\(/i);
+  if (fnMatch?.[1]) return ` (missing function "${fnMatch[1]}")`;
+  const rpcMatch = msg.match(/Could not find the function\s+([a-z0-9_.]+)/i);
+  if (rpcMatch?.[1]) return ` (missing RPC "${rpcMatch[1]}")`;
+  return "";
+}
+
 function specificFallback(error: BackendErrorLike, code: BackendErrorCode): string {
+  const schemaDetail = extractSafeSchemaDetail(error);
   switch (error.code) {
     case "23503":
       return "A referenced clinic, facility, doctor, patient, or staff assignment could not be verified for the active clinic";
@@ -113,15 +131,15 @@ function specificFallback(error: BackendErrorLike, code: BackendErrorCode): stri
     case "40001":
       return "This record changed since it was loaded; please refresh and try again";
     case "PGRST202":
-      return "Database update required [PGRST202]: database function signature or schema cache is out of date; run the 20261211133000 SQL migration in Supabase SQL Editor and retry.";
+      return `Database update required [PGRST202${schemaDetail}]: database function signature or schema cache is out of date; run the 20261211143000 SQL migration in Supabase SQL Editor and retry.`;
     case "PGRST200":
-      return "Database update required [PGRST200]: relationship metadata cache is out of date; run the 20261211133000 SQL migration in Supabase SQL Editor and retry.";
+      return `Database update required [PGRST200${schemaDetail}]: relationship metadata cache is out of date; run the 20261211143000 SQL migration in Supabase SQL Editor and retry.`;
     case "42883":
-      return "Database update required [42883]: required database helper function is missing or mismatched; run the 20261211133000 SQL migration in Supabase SQL Editor and retry.";
+      return `Database update required [42883${schemaDetail}]: required database helper function is missing or mismatched; run the 20261211143000 SQL migration in Supabase SQL Editor and retry.`;
     case "42703":
-      return "Database update required [42703]: database column or trigger field mismatch; run the 20261211133000 SQL migration in Supabase SQL Editor and retry.";
+      return `Database update required [42703${schemaDetail}]: database column or trigger field mismatch; run the 20261211143000 SQL migration in Supabase SQL Editor and retry.`;
     case "42P01":
-      return "Database update required [42P01]: required database object is missing; run the 20261211133000 SQL migration in Supabase SQL Editor and retry.";
+      return `Database update required [42P01${schemaDetail}]: required database object is missing; run the 20261211143000 SQL migration in Supabase SQL Editor and retry.`;
     default:
       return defaultMessage(code);
   }
