@@ -33,7 +33,11 @@ function ReceptionistsPage() {
     if (!deleteTarget) return;
     setIsDeleting(true);
     try {
-      await softDeleteStaff(deleteTarget.id);
+      await softDeleteStaff(deleteTarget.id, {
+        role: "receptionist",
+        clinicId: deleteTarget.clinicId,
+        email: deleteTarget.email,
+      });
       toast.success(`${deleteTarget.name} has been moved to Trash (held for 10 days, purged after 60 days)`);
       setDeleteTarget(null);
     } catch (err) {

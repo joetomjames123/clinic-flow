@@ -1631,11 +1631,19 @@ export class SupabaseWorkspaceRepository implements WorkspaceRepository {
     };
   }
 
+  private static readonly UUID_REGEX =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+  private isUuid(value: string | null | undefined): value is string {
+    return Boolean(value && SupabaseWorkspaceRepository.UUID_REGEX.test(value));
+  }
+
   private buildStaffRpcParams(target: StaffRoleTarget) {
+    const rawHospitalId = target.clinicId || target.previousClinicId || null;
     const hospitalId =
       target.role === "super_admin"
         ? null
-        : (target.clinicId || target.previousClinicId || null);
+        : (this.isUuid(rawHospitalId) ? rawHospitalId : null);
     return {
       p_user_id: target.userId,
       p_role_code: target.role ?? null,
@@ -1649,13 +1657,16 @@ export class SupabaseWorkspaceRepository implements WorkspaceRepository {
     return (
       error.code === "PGRST202" ||
       error.code === "42883" ||
+      error.code === "42703" ||
       msg.includes("p_role_code") ||
       msg.includes("p_hospital_id") ||
+      msg.includes("deleted_at") ||
       msg.includes("could not find the function")
     );
   }
 
   async softDeleteStaffRole(target: StaffRoleTarget): Promise<void> {
+    if (!this.isUuid(target.userId)) return;
     const now = new Date().toISOString();
     const params = this.buildStaffRpcParams(target);
     const { error } = await this.client.rpc("soft_delete_staff_member", params);
@@ -1684,6 +1695,11 @@ export class SupabaseWorkspaceRepository implements WorkspaceRepository {
 
         const directResult = await directQuery;
         if (!directResult.error) return;
+        console.warn("Role-scoped soft-delete requires latest SQL migration:", error, directResult.error);
+        throw toSafeBackendError(
+          error,
+          "Database update required: run the 20261211120000 SQL migration in Supabase SQL Editor and retry.",
+        );
       }
       console.warn("Could not soft delete role-scoped staff via RPC:", error);
       throw toSafeBackendError(error, "Failed to delete selected user role");
@@ -1710,6 +1726,7 @@ export class SupabaseWorkspaceRepository implements WorkspaceRepository {
   }
 
   async restoreStaffRole(target: StaffRoleTarget): Promise<void> {
+    if (!this.isUuid(target.userId)) return;
     const now = new Date().toISOString();
     const params = this.buildStaffRpcParams(target);
     const { error } = await this.client.rpc("restore_staff_member", params);
@@ -1738,6 +1755,11 @@ export class SupabaseWorkspaceRepository implements WorkspaceRepository {
 
         const directResult = await directQuery;
         if (!directResult.error) return;
+        console.warn("Role-scoped restore requires latest SQL migration:", error, directResult.error);
+        throw toSafeBackendError(
+          error,
+          "Database update required: run the 20261211120000 SQL migration in Supabase SQL Editor and retry.",
+        );
       }
       console.warn("Could not restore role-scoped staff via RPC:", error);
       throw toSafeBackendError(error, "Failed to restore selected user role");
@@ -1764,11 +1786,19 @@ export class SupabaseWorkspaceRepository implements WorkspaceRepository {
   }
 
   async permanentlyDeleteStaffRole(target: StaffRoleTarget): Promise<void> {
+    if (!this.isUuid(target.userId)) return;
     const params = this.buildStaffRpcParams(target);
     const { error } = await this.client.rpc("permanently_delete_staff_user", params);
     if (!error) return;
 
     if (target.role) {
+      if (this.isMissingStaffScopeSignature(error)) {
+        console.warn("Role-scoped permanent delete requires latest SQL migration:", error);
+        throw toSafeBackendError(
+          error,
+          "Database update required: run the 20261211120000 SQL migration in Supabase SQL Editor and retry.",
+        );
+      }
       console.warn("Could not permanently delete role-scoped staff via RPC:", error);
       throw toSafeBackendError(error, "Failed to permanently delete selected user role");
     }

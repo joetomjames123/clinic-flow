@@ -214,6 +214,25 @@ test("Supabase workspace repository avoids PostgrestFilterBuilder .catch and del
   assert.match(workspaceDataSource, /repository\?\.permanentlyDeleteStaffRole/);
 });
 
+test("Doctors and Receptionists pages also pass role and clinic scopes on deletion and safe-error allows lifecycle messages", async () => {
+  const doctorsSource = await readFile(new URL("../routes/app.doctors.tsx", import.meta.url), "utf8");
+  const receptionistsSource = await readFile(
+    new URL("../routes/app.receptionists.tsx", import.meta.url),
+    "utf8",
+  );
+  const safeErrorSource = await readFile(
+    new URL("./backend/safe-error.ts", import.meta.url),
+    "utf8",
+  );
+
+  assert.match(doctorsSource, /softDeleteStaff\(deleteTarget\.id,\s*\{[\s\S]*?role:\s*"doctor"/);
+  assert.match(receptionistsSource, /softDeleteStaff\(deleteTarget\.id,\s*\{[\s\S]*?role:\s*"receptionist"/);
+  assert.match(safeErrorSource, /Cannot delete permanent test accounts/);
+  assert.match(safeErrorSource, /is currently in Trash/);
+  assert.match(safeErrorSource, /Database update required:/);
+  assert.match(repositorySource, /Database update required:/);
+});
+
 test("Auth and AppShell exclude soft-deleted staff_roles with backward-compatible column fallback", () => {
   assert.match(authSource, /\.is\("deleted_at",\s*null\)/);
   assert.match(appShellSource, /\.is\("deleted_at",\s*null\)/);

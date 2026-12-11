@@ -1048,14 +1048,45 @@ as $$
     profile.id as user_id,
     null::uuid as hospital_id,
     'unassigned'::text as role_code,
-    true as active,
+    (
+      (auth_u.id is null or ((auth_u.banned_until is null or auth_u.banned_until <= now()) and coalesce(auth_u.raw_app_meta_data->>'banned', 'false') <> 'true'))
+      and not exists (
+        select 1 from public.staff_memberships m
+        where m.user_id = profile.id
+          and (not coalesce(m.active, true) or m.deleted_at is not null)
+      )
+    ) as active,
     null::text as specialty,
     null::text as shift,
     profile.display_name,
     profile.email,
     profile.phone,
-    'Active' as status,
-    null::timestamptz as deleted_at,
+    case
+      when (
+        (auth_u.id is not null and ((auth_u.banned_until is not null and auth_u.banned_until > now()) or coalesce(auth_u.raw_app_meta_data->>'banned', 'false') = 'true'))
+        or exists (
+          select 1 from public.staff_memberships m
+          where m.user_id = profile.id
+            and (not coalesce(m.active, true) or m.deleted_at is not null)
+        )
+      ) then 'Inactive'
+      else 'Active'
+    end as status,
+    case
+      when (
+        (auth_u.id is not null and ((auth_u.banned_until is not null and auth_u.banned_until > now()) or coalesce(auth_u.raw_app_meta_data->>'banned', 'false') = 'true'))
+        or exists (
+          select 1 from public.staff_memberships m
+          where m.user_id = profile.id
+            and (not coalesce(m.active, true) or m.deleted_at is not null)
+        )
+      ) then coalesce(
+        (select max(m.deleted_at) from public.staff_memberships m where m.user_id = profile.id),
+        auth_u.updated_at,
+        now()
+      )
+      else null::timestamptz
+    end as deleted_at,
     null::text as employee_number
   from public.profiles profile
   left join auth.users auth_u on auth_u.id = profile.id
@@ -1066,19 +1097,7 @@ as $$
     and not exists (
       select 1 from public.platform_admins pa where pa.user_id = profile.id
     )
-    and not exists (
-      select 1 from public.staff_memberships m
-      where m.user_id = profile.id
-        and (not coalesce(m.active, true) or m.deleted_at is not null)
-    )
-    and (
-      auth_u.id is null
-      or (
-        (auth_u.banned_until is null or auth_u.banned_until <= now())
-        and coalesce(auth_u.raw_app_meta_data->>'banned', 'false') <> 'true'
-        and coalesce(auth_u.raw_app_meta_data->>'permanently_deleted', 'false') <> 'true'
-      )
-    );
+    and coalesce(auth_u.raw_app_meta_data->>'permanently_deleted', 'false') <> 'true';
 $$;
 
 grant execute on function public.list_current_staff() to authenticated;
@@ -1349,7 +1368,7 @@ begin
     where id = p_user_id;
   end if;
 
-  if v_auth_hospital_id is not null then
+  if v_auth_hospital_id is not null and exists (select 1 from public.hospitals h where h.id = v_auth_hospital_id) then
     insert into public.audit_events (
       hospital_id, actor_user_id, actor_role, action, entity_type, entity_id
     ) values (
@@ -1566,21 +1585,29 @@ begin
     limit 1;
 
     if v_restore_hospital_id is not null then
-      update public.staff_memberships
+      update public.staff_memberships m
       set hospital_id = v_restore_hospital_id,
           role_code = v_restore_role_code,
           facility_id = null,
           department_id = null,
           employee_number = case
-            when hospital_id is distinct from v_restore_hospital_id or employee_number is null or btrim(employee_number) = ''
+            when m.hospital_id is distinct from v_restore_hospital_id
+              or m.employee_number is null
+              or btrim(m.employee_number) = ''
+              or exists (
+                select 1 from public.staff_memberships m2
+                where m2.hospital_id = v_restore_hospital_id
+                  and m2.employee_number = m.employee_number
+                  and m2.user_id <> p_user_id
+              )
               then private.next_staff_employee_number(v_restore_hospital_id, v_restore_role_code, p_user_id)
-            else employee_number
+            else m.employee_number
           end,
           active = true,
           status = 'Active',
           deleted_at = null,
           updated_at = now()
-      where user_id = p_user_id;
+      where m.user_id = p_user_id;
 
       if not found then
         insert into public.staff_memberships (user_id, hospital_id, role_code, employee_number, active, status)
@@ -1593,9 +1620,10 @@ begin
           'Active'
         );
       end if;
-    elsif exists (select 1 from public.platform_admins pa where pa.user_id = p_user_id and pa.active = true and pa.deleted_at is null) then
+    elsif exists (select 1 from public.platform_admins pa where pa.user_id = p_user_id and pa.active = true and pa.deleted_at is null)
+       or v_role_code = 'unassigned' then
       update public.staff_memberships
-      set role_code = 'super_admin',
+      set role_code = case when v_role_code = 'unassigned' then role_code else 'super_admin' end,
           active = true,
           status = 'Active',
           deleted_at = null,
@@ -1610,7 +1638,7 @@ begin
       updated_at = now()
   where id = p_user_id;
 
-  if v_auth_hospital_id is not null then
+  if v_auth_hospital_id is not null and exists (select 1 from public.hospitals h where h.id = v_auth_hospital_id) then
     insert into public.audit_events (
       hospital_id, actor_user_id, actor_role, action, entity_type, entity_id
     ) values (
@@ -1891,7 +1919,7 @@ begin
     end;
   end if;
 
-  if v_auth_hospital_id is not null then
+  if v_auth_hospital_id is not null and exists (select 1 from public.hospitals h where h.id = v_auth_hospital_id) then
     insert into public.audit_events (
       hospital_id, actor_user_id, actor_role, action, entity_type, entity_id
     ) values (
