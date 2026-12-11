@@ -41,7 +41,31 @@ test("clinical operations migration repairs facilities, active_doctor_assignment
   assert.match(migrationSource, /trg_lab_orders_staff_hospital/);
 });
 
-test("safe-error surfaces actionable domain guidance and classifies FK/schema/conflict codes without leaking SQL details", () => {
+test("complete clinical workflow repair migration eliminates 42703 trigger field bug and heals drifted schema state", async () => {
+  const repairSource = await readFile(
+    new URL(
+      "../../supabase/migrations/20261211133000_complete_clinical_workflow_repair.sql",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+
+  // Must extract polymorphic staff column dynamically via to_jsonb() to avoid 42703 record "new" has no field errors
+  assert.match(repairSource, /to_jsonb\(new\)\s*->>\s*v_column_name/);
+  assert.match(repairSource, /to_jsonb\(old\)\s*->>\s*v_column_name/);
+  assert.doesNotMatch(repairSource, /when 'doctor_user_id' then new\.doctor_user_id/);
+
+  // Drops any stale overloads and recreates canonical RPCs + grants + schema reload
+  assert.match(repairSource, /drop function if exists %I\.%I\(%s\)/);
+  assert.match(repairSource, /create or replace function public\.book_appointment\(/);
+  assert.match(repairSource, /create or replace function public\.update_appointment\(/);
+  assert.match(repairSource, /create or replace function public\.sign_prescription\(/);
+  assert.match(repairSource, /create or replace function public\.record_lab_result\(/);
+  assert.match(repairSource, /create or replace function public\.list_active_doctors_with_counts\(/);
+  assert.match(repairSource, /notify pgrst, 'reload schema';/);
+});
+
+test("safe-error surfaces actionable domain guidance and distinguishes schema/cache codes without leaking SQL details", () => {
   assert.equal(
     toSafeBackendError({ code: "23503", message: "The doctor has no active hospital facility" }).message,
     "The doctor has no active hospital facility",
@@ -58,8 +82,24 @@ test("safe-error surfaces actionable domain guidance and classifies FK/schema/co
     "Appointment changed since it was loaded",
   );
   assert.equal(
-    toSafeBackendError({ code: "42703", message: 'column "deleted_at" does not exist' }).message,
-    "Database update required: run the 20261211130000 SQL migration in Supabase SQL Editor and retry.",
+    toSafeBackendError({ code: "PGRST202", message: "Could not find the function public.book_appointment in the schema cache" }).message,
+    "Database update required [PGRST202]: database function signature or schema cache is out of date; run the 20261211133000 SQL migration in Supabase SQL Editor and retry.",
+  );
+  assert.equal(
+    toSafeBackendError({ code: "PGRST200", message: "Could not find a relationship between appointments and patients" }).message,
+    "Database update required [PGRST200]: relationship metadata cache is out of date; run the 20261211133000 SQL migration in Supabase SQL Editor and retry.",
+  );
+  assert.equal(
+    toSafeBackendError({ code: "42883", message: "function private.claim_command(text, text) does not exist" }).message,
+    "Database update required [42883]: required database helper function is missing or mismatched; run the 20261211133000 SQL migration in Supabase SQL Editor and retry.",
+  );
+  assert.equal(
+    toSafeBackendError({ code: "42703", message: 'record "new" has no field "clinician_user_id"' }).message,
+    "Database update required [42703]: database column or trigger field mismatch; run the 20261211133000 SQL migration in Supabase SQL Editor and retry.",
+  );
+  assert.equal(
+    toSafeBackendError({ code: "42P01", message: 'relation "public.idempotency_keys" does not exist' }).message,
+    "Database update required [42P01]: required database object is missing; run the 20261211133000 SQL migration in Supabase SQL Editor and retry.",
   );
   assert.equal(
     toSafeBackendError({ code: "22P02", message: 'invalid input syntax for type uuid: "bad"' }).message,
@@ -67,7 +107,7 @@ test("safe-error surfaces actionable domain guidance and classifies FK/schema/co
   );
 });
 
-test("repository prefers matching active hospital doctor rows and keeps loadDoctorNames non-fatal", async () => {
+test("repository prefers matching active hospital doctor rows and makes targeted reload non-fatal", async () => {
   const repoSource = await readFile(
     new URL("./supabase/workspace-repository.ts", import.meta.url),
     "utf8",
@@ -75,4 +115,5 @@ test("repository prefers matching active hospital doctor rows and keeps loadDoct
 
   assert.match(repoSource, /m\.user_id === row\.user_id && m\.hospital_id === hospital\.id/);
   assert.match(repoSource, /Failed to load doctor names:/);
+  assert.match(repoSource, /falling back to snapshot load:/);
 });

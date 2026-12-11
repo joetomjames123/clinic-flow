@@ -834,17 +834,21 @@ export class SupabaseWorkspaceRepository implements WorkspaceRepository {
     collection: keyof WorkspaceSnapshot,
     id: string,
   ): Promise<T> {
-    if (collection === "appointments") {
-      const page = await this.listAppointments({ recordId: id, limit: 1 });
-      if (page.rows[0]) return page.rows[0] as T;
-    }
-    if (collection === "prescriptions") {
-      const page = await this.listPrescriptions({ recordId: id, limit: 1 });
-      if (page.rows[0]) return page.rows[0] as T;
-    }
-    if (collection === "labReports") {
-      const page = await this.listLabReports({ recordId: id, limit: 1 });
-      if (page.rows[0]) return page.rows[0] as T;
+    const targetedLoaders: Partial<
+      Record<keyof WorkspaceSnapshot, (input: RecordPageInput) => Promise<RecordPage<unknown>>>
+    > = {
+      appointments: (input) => this.listAppointments(input),
+      prescriptions: (input) => this.listPrescriptions(input),
+      labReports: (input) => this.listLabReports(input),
+    };
+    const loadTargeted = targetedLoaders[collection];
+    if (loadTargeted) {
+      try {
+        const page = await loadTargeted({ recordId: id, limit: 1 });
+        if (page.rows[0]) return page.rows[0] as T;
+      } catch (error) {
+        console.warn(`Targeted ${String(collection)} reload failed; falling back to snapshot load:`, error);
+      }
     }
     const snapshot = await this.load();
     const value = (snapshot[collection] as Array<{ id: string }>).find((item) => item.id === id);

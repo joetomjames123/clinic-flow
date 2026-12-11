@@ -112,11 +112,15 @@ function specificFallback(error: BackendErrorLike, code: BackendErrorCode): stri
     case "40001":
       return "This record changed since it was loaded; please refresh and try again";
     case "PGRST202":
+      return "Database update required [PGRST202]: database function signature or schema cache is out of date; run the 20261211133000 SQL migration in Supabase SQL Editor and retry.";
     case "PGRST200":
+      return "Database update required [PGRST200]: relationship metadata cache is out of date; run the 20261211133000 SQL migration in Supabase SQL Editor and retry.";
     case "42883":
+      return "Database update required [42883]: required database helper function is missing or mismatched; run the 20261211133000 SQL migration in Supabase SQL Editor and retry.";
     case "42703":
+      return "Database update required [42703]: database column or trigger field mismatch; run the 20261211133000 SQL migration in Supabase SQL Editor and retry.";
     case "42P01":
-      return "Database update required: run the 20261211130000 SQL migration in Supabase SQL Editor and retry.";
+      return "Database update required [42P01]: required database object is missing; run the 20261211133000 SQL migration in Supabase SQL Editor and retry.";
     default:
       return defaultMessage(code);
   }
