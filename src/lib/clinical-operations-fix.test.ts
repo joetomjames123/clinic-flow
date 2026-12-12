@@ -241,3 +241,100 @@ test("prescriptions use Trash lifecycle and 10-Day Hold is enforced across Trash
     "10-Day Hold active: record can only be permanently deleted after 10 days (8 day(s) remaining).",
   );
 });
+
+test("doctor invite layout uses static grid spans with only name, phone, email, and qualification required", async () => {
+  const doctorNewSource = await readFile(
+    new URL("../routes/app.doctors.new.tsx", import.meta.url),
+    "utf8",
+  );
+  const usersSource = await readFile(
+    new URL("../routes/app.users.tsx", import.meta.url),
+    "utf8",
+  );
+
+  // Static column classes so Tailwind v4 never strips responsive grid spans
+  assert.match(doctorNewSource, /FIELD_SPAN_CLASS/);
+  assert.doesNotMatch(doctorNewSource, /md:col-span-\$\{/);
+
+  // Only Name, Phone, Email, and Qualification are validated as required
+  assert.match(
+    doctorNewSource,
+    /if \(!name\.trim\(\) \|\| !phone\.trim\(\) \|\| !email\.trim\(\) \|\| !qualification\.trim\(\)\)/,
+  );
+  assert.match(doctorNewSource, /Specialty \(optional\)/);
+  assert.match(doctorNewSource, /Medical registration No\. \(optional\)/);
+  assert.match(doctorNewSource, /Consultation fee \(₹\) \(optional\)/);
+
+  // Users modal invite also keeps consultation fee optional without forcing 500
+  assert.match(usersSource, /!inviteStaffForm\.phone\.trim\(\) \|\| !inviteStaffForm\.qualification\.trim\(\)/);
+  assert.doesNotMatch(usersSource, /consultationFee:\s*inviteStaffForm\.consultationFee\s*\|\|\s*500/);
+});
+
+test("consultation fee defaults to 0 when unset and honors invite or settings updates during medicine import", async () => {
+  const billingNewSource = await readFile(
+    new URL("../routes/app.billing.new.tsx", import.meta.url),
+    "utf8",
+  );
+  const settingsSource = await readFile(
+    new URL("../routes/app.settings.tsx", import.meta.url),
+    "utf8",
+  );
+  const repositorySource = await readFile(
+    new URL("./supabase/workspace-repository.ts", import.meta.url),
+    "utf8",
+  );
+  const workspaceSource = await readFile(
+    new URL("./workspace-data.tsx", import.meta.url),
+    "utf8",
+  );
+
+  // Authoritative doctor fee (including explicit 0) is respected when importing Rx
+  assert.match(billingNewSource, /const resolveDoctorFee = \(docName\?: string, docId\?: string\)/);
+  assert.match(billingNewSource, /foundDoc\?\.consultationFee !== undefined && foundDoc\?\.consultationFee !== null/);
+  assert.match(billingNewSource, /resolveDoctorFee\(docTarget, rx\.doctorId\)/);
+
+  // Settings syncs explicit 0 too and repository persists staff_memberships updates reliably
+  assert.match(settingsSource, /resolvedFee !== undefined && resolvedFee !== null/);
+  assert.match(repositorySource, /throwIfError\(memberError\)/);
+  assert.match(workspaceSource, /consultationFee:\s*input\.consultationFee \?\? 0/);
+});
+
+test("clinical admins can reset passwords for clinic users and doctors only see their own prescriptions", async () => {
+  const usersSource = await readFile(
+    new URL("../routes/app.users.tsx", import.meta.url),
+    "utf8",
+  );
+  const workspaceSource = await readFile(
+    new URL("./workspace-data.tsx", import.meta.url),
+    "utf8",
+  );
+  const repositorySource = await readFile(
+    new URL("./supabase/workspace-repository.ts", import.meta.url),
+    "utf8",
+  );
+  const migrationSource = await readFile(
+    new URL(
+      "../../supabase/migrations/20261212100000_clinic_admin_password_reset_and_doctor_prescriptions.sql",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+
+  // Clinical Admin password reset gating & backend enforcement
+  assert.match(usersSource, /const canResetPassword = useCallback/);
+  assert.match(usersSource, /user\?\.role === "clinic_admin"/);
+  assert.match(usersSource, /canResetPassword\(member\)/);
+  assert.match(usersSource, /canResetPassword\(selectedProfile\)/);
+  assert.match(workspaceSource, /actor\.role !== "super_admin" && actor\.role !== "clinic_admin"/);
+  assert.match(migrationSource, /create or replace function public\.admin_reset_user_password\(/);
+  assert.match(migrationSource, /coalesce\(private\.current_role_code\(\), ''\) = 'clinic_admin'/);
+
+  // Doctor prescription isolation across RLS, repository, and context
+  assert.match(workspaceSource, /export function isPrescriptionOwnedByDoctor\(/);
+  assert.match(workspaceSource, /user\.role === "doctor"\s*\?\s*\{\s*\.\.\.input,\s*doctorId:\s*user\.userId\s*\}/);
+  assert.match(workspaceSource, /isPrescriptionOwnedByDoctor\(pr, user\)/);
+  assert.match(repositorySource, /if \(input\.doctorId\) query = query\.eq\("prescriber_user_id", input\.doctorId\)/);
+  assert.match(repositorySource, /doctorId:\s*row\.prescriber_user_id/);
+  assert.match(migrationSource, /drop policy if exists prescriptions_select on public\.prescriptions/);
+  assert.match(migrationSource, /prescriber_user_id = auth\.uid\(\)/);
+});

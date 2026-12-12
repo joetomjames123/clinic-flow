@@ -35,6 +35,8 @@ const SAFE_MESSAGE_PATTERNS: ReadonlyArray<RegExp> = [
   /^Idempotency key is already used/,
   /^Invalid (?:appointment|blood group|clinic|facility|department|idempotency key|invitation redirect|patient sex)/,
   /^Invoice (?:database identifier is missing|not found)/,
+  /^Only super admin or clinical admin/,
+  /^Password must be at least/,
   /^Patient (?:contact details|medical lists) exceed/,
   /^Patient record not found$/,
   /^Platform administrator permission is required$/,

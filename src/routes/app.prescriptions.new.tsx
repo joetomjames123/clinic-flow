@@ -55,7 +55,7 @@ function NewPrescription() {
 
   const seed = useMemo(() => edit ? prescriptions.find(p => p.id === edit) : undefined, [edit, prescriptions]);
   const isDoctor = user?.role === "doctor";
-  const isOwnRx = !seed || (isDoctor && seed.doctor === user?.name);
+  const isOwnRx = !seed || (isDoctor && (seed.doctorId ? seed.doctorId === user?.userId : seed.doctor === user?.name));
 
   const [patient, setPatient] = useState<PatientOption | null>(
     patientParam

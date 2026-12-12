@@ -282,8 +282,8 @@ function UsersPage() {
     gender: string;
     qualification: string;
     medicalRegistrationNumber: string;
-    experienceYears: number;
-    consultationFee: number;
+    experienceYears: string;
+    consultationFee: string;
     workingHours: string;
     notes: string;
   }>({
@@ -292,14 +292,14 @@ function UsersPage() {
     email: "",
     phone: "",
     hospitalId: clinics[0]?.id || "",
-    specialty: "General Medicine",
+    specialty: "",
     shift: "Morning (9 AM - 5 PM)",
-    gender: "other",
+    gender: "",
     qualification: "",
     medicalRegistrationNumber: "",
-    experienceYears: 0,
-    consultationFee: 500,
-    workingHours: "9:00 AM - 5:00 PM",
+    experienceYears: "",
+    consultationFee: "",
+    workingHours: "",
     notes: "",
   });
 
@@ -418,6 +418,13 @@ function UsersPage() {
       return;
     }
 
+    if (inviteStaffForm.role === "doctor") {
+      if (!inviteStaffForm.phone.trim() || !inviteStaffForm.qualification.trim()) {
+        toast.error("Name, phone number, email, and qualification are required for doctors");
+        return;
+      }
+    }
+
     if (inviteStaffForm.role !== "super_admin" && !inviteStaffForm.hospitalId) {
       toast.error("Please select a clinic to assign this user to");
       return;
@@ -429,18 +436,26 @@ function UsersPage() {
         let roleTitle = "";
 
         if (inviteStaffForm.role === "doctor") {
+          const parsedExperience =
+            inviteStaffForm.experienceYears.trim() === ""
+              ? undefined
+              : Number(inviteStaffForm.experienceYears);
+          const parsedConsultationFee =
+            inviteStaffForm.consultationFee.trim() === ""
+              ? undefined
+              : Number(inviteStaffForm.consultationFee);
           res = await createDoctor({
             name: inviteStaffForm.name.trim(),
             email: inviteStaffForm.email.trim(),
             phone: inviteStaffForm.phone.trim(),
-            specialty: inviteStaffForm.specialty.trim() || "General Medicine",
-            qualification: inviteStaffForm.qualification.trim() || "MBBS",
-            medicalRegistrationNumber: inviteStaffForm.medicalRegistrationNumber.trim() || `REG-${Math.floor(100000 + Math.random() * 900000)}`,
-            experienceYears: inviteStaffForm.experienceYears || 0,
-            gender: inviteStaffForm.gender as any || "other",
-            consultationFee: inviteStaffForm.consultationFee || 500,
-            workingHours: inviteStaffForm.workingHours.trim() || "9:00 AM - 5:00 PM",
-            notes: inviteStaffForm.notes.trim(),
+            specialty: inviteStaffForm.specialty.trim() || undefined,
+            qualification: inviteStaffForm.qualification.trim(),
+            medicalRegistrationNumber: inviteStaffForm.medicalRegistrationNumber.trim() || undefined,
+            experienceYears: parsedExperience,
+            gender: (inviteStaffForm.gender as "female" | "male" | "other" | "") || undefined,
+            consultationFee: parsedConsultationFee,
+            workingHours: inviteStaffForm.workingHours.trim() || undefined,
+            notes: inviteStaffForm.notes.trim() || undefined,
             hospitalId: inviteStaffForm.hospitalId,
           });
           roleTitle = "Doctor";
@@ -491,14 +506,14 @@ function UsersPage() {
           email: "",
           phone: "",
           hospitalId: clinics[0]?.id || "",
-          specialty: "General Medicine",
+          specialty: "",
           shift: "Morning (9 AM - 5 PM)",
-          gender: "other",
+          gender: "",
           qualification: "",
           medicalRegistrationNumber: "",
-          experienceYears: 0,
-          consultationFee: 500,
-          workingHours: "9:00 AM - 5:00 PM",
+          experienceYears: "",
+          consultationFee: "",
+          workingHours: "",
           notes: "",
         });
     } catch (error) {
@@ -578,6 +593,18 @@ function UsersPage() {
       (user?.email && member.email && user.email.toLowerCase() === member.email.toLowerCase())
     ) {
       return true;
+    }
+    return false;
+  }, [user]);
+
+  const canResetPassword = useCallback((member: StaffMember) => {
+    if (!member.email) return false;
+    if (user?.role === "super_admin") return true;
+    if (user?.role === "clinic_admin") {
+      return (
+        member.role !== "super_admin" &&
+        (!user.clinicId || !member.clinicId || member.clinicId === user.clinicId)
+      );
     }
     return false;
   }, [user]);
@@ -832,8 +859,17 @@ function UsersPage() {
 
                   {inviteStaffForm.role === "doctor" && (
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                      <div className="space-y-1.5 md:col-span-2">
-                        <Label>Medical Specialty</Label>
+                      <div className="space-y-1.5">
+                        <Label>Qualification *</Label>
+                        <Input
+                          value={inviteStaffForm.qualification}
+                          onChange={(e) => setInviteStaffForm({ ...inviteStaffForm, qualification: e.target.value })}
+                          className="h-11 rounded-xl"
+                          placeholder="e.g. MBBS, MD"
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label>Medical Specialty (optional)</Label>
                         <Input
                           value={inviteStaffForm.specialty}
                           onChange={(e) => setInviteStaffForm({ ...inviteStaffForm, specialty: e.target.value })}
@@ -842,7 +878,7 @@ function UsersPage() {
                         />
                       </div>
                       <div className="space-y-1.5">
-                        <Label>Gender</Label>
+                        <Label>Gender (optional)</Label>
                         <Select value={inviteStaffForm.gender} onValueChange={(value) => setInviteStaffForm({ ...inviteStaffForm, gender: value })}>
                           <SelectTrigger className="h-11 rounded-xl"><SelectValue placeholder="Select" /></SelectTrigger>
                           <SelectContent>
@@ -853,16 +889,7 @@ function UsersPage() {
                         </Select>
                       </div>
                       <div className="space-y-1.5">
-                        <Label>Qualification</Label>
-                        <Input
-                          value={inviteStaffForm.qualification}
-                          onChange={(e) => setInviteStaffForm({ ...inviteStaffForm, qualification: e.target.value })}
-                          className="h-11 rounded-xl"
-                          placeholder="e.g. MBBS, MD"
-                        />
-                      </div>
-                      <div className="space-y-1.5">
-                        <Label>Medical Registration No.</Label>
+                        <Label>Medical Registration No. (optional)</Label>
                         <Input
                           value={inviteStaffForm.medicalRegistrationNumber}
                           onChange={(e) => setInviteStaffForm({ ...inviteStaffForm, medicalRegistrationNumber: e.target.value })}
@@ -871,29 +898,30 @@ function UsersPage() {
                         />
                       </div>
                       <div className="space-y-1.5">
-                        <Label>Experience (years)</Label>
+                        <Label>Experience in years (optional)</Label>
                         <Input
                           type="number"
                           min="0"
                           value={inviteStaffForm.experienceYears}
-                          onChange={(e) => setInviteStaffForm({ ...inviteStaffForm, experienceYears: Number(e.target.value) })}
+                          onChange={(e) => setInviteStaffForm({ ...inviteStaffForm, experienceYears: e.target.value })}
                           className="h-11 rounded-xl"
                           placeholder="e.g. 5"
                         />
                       </div>
                       <div className="space-y-1.5">
-                        <Label>Consultation Fee (₹)</Label>
+                        <Label>Consultation Fee (₹) (optional)</Label>
                         <Input
                           type="number"
                           min="0"
+                          step="0.01"
                           value={inviteStaffForm.consultationFee}
-                          onChange={(e) => setInviteStaffForm({ ...inviteStaffForm, consultationFee: Number(e.target.value) })}
+                          onChange={(e) => setInviteStaffForm({ ...inviteStaffForm, consultationFee: e.target.value })}
                           className="h-11 rounded-xl"
-                          placeholder="e.g. 500"
+                          placeholder="0 (leave blank if not set)"
                         />
                       </div>
-                      <div className="space-y-1.5">
-                        <Label>Working Hours</Label>
+                      <div className="space-y-1.5 md:col-span-2">
+                        <Label>Working Hours (optional)</Label>
                         <Input
                           value={inviteStaffForm.workingHours}
                           onChange={(e) => setInviteStaffForm({ ...inviteStaffForm, workingHours: e.target.value })}
@@ -902,7 +930,7 @@ function UsersPage() {
                         />
                       </div>
                       <div className="space-y-1.5 md:col-span-2">
-                        <Label>Notes</Label>
+                        <Label>Notes (optional)</Label>
                         <Textarea
                           value={inviteStaffForm.notes}
                           onChange={(e) => setInviteStaffForm({ ...inviteStaffForm, notes: e.target.value })}
@@ -1272,7 +1300,7 @@ function UsersPage() {
                           <span>Resend Invitation</span>
                         </Button>
                       )}
-                      {user?.role === "super_admin" && Boolean(member.email) && (
+                      {canResetPassword(member) && (
                         <Button
                           type="button"
                           variant="ghost"
@@ -1503,7 +1531,7 @@ function UsersPage() {
                   Edit Details
                 </Button>
               )}
-              {selectedProfile && user?.role === "super_admin" && Boolean(selectedProfile.email) && (
+              {selectedProfile && canResetPassword(selectedProfile) && (
                 <Button
                   variant="outline"
                   className="gap-1.5 border-amber-500/30 text-amber-600 dark:text-amber-500 hover:bg-amber-50 dark:hover:bg-amber-950/20"
@@ -1817,7 +1845,9 @@ function UsersPage() {
             className="space-y-4 py-2"
           >
             <div className="rounded-xl border border-amber-500/20 bg-amber-50/50 dark:bg-amber-950/20 p-3 text-xs space-y-1">
-              <div className="font-semibold text-amber-800 dark:text-amber-400">Super Admin Privilege</div>
+              <div className="font-semibold text-amber-800 dark:text-amber-400">
+                {user?.role === "super_admin" ? "Super Admin Privilege" : "Clinical Admin Privilege"}
+              </div>
               <div className="text-muted-foreground">
                 Role: <Badge variant="outline" className="ml-1 text-[11px] font-semibold">{passwordResetTarget ? (roleLabels[passwordResetTarget.role] || passwordResetTarget.role) : ""}</Badge>
               </div>
@@ -1947,7 +1977,6 @@ function UsersPage() {
                         <Label className="text-xs font-semibold text-muted-foreground" htmlFor="edit-doctor-specialty">Specialty *</Label>
                         <Input
                           id="edit-doctor-specialty"
-                          required
                           className="h-10 rounded-xl"
                           placeholder="General Medicine"
                           value={editStaffSpecialty}

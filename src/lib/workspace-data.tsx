@@ -21,6 +21,7 @@ import type {
   RecordPage,
   RecordPageInput,
 } from "./backend/workspace-repository";
+import { toSafeBackendError } from "./backend/safe-error";
 import { localRecordPage } from "./record-page";
 import { sendInvitationEmail, registerLocalInviteToken, getAppBaseUrl } from "./email-service";
 import { formatAuditAction } from "./prescription-fields";
@@ -514,6 +515,7 @@ export type Prescription = {
   clinicId: string;
   patientId: string;
   patient: string;
+  doctorId?: string;
   doctor: string;
   date: string;
   presentingComplaints?: string;
@@ -922,16 +924,16 @@ export interface BillLineInput {
 
 export interface DoctorInput {
   name: string;
-  specialty: string;
+  specialty?: string;
   email: string;
   phone: string;
-  gender: "female" | "male" | "other" | "";
+  gender?: "female" | "male" | "other" | "";
   qualification: string;
-  medicalRegistrationNumber: string;
-  experienceYears: number;
-  consultationFee: number;
-  workingHours: string;
-  notes: string;
+  medicalRegistrationNumber?: string;
+  experienceYears?: number;
+  consultationFee?: number;
+  workingHours?: string;
+  notes?: string;
   photo?: File | null;
   hospitalId?: string;
 }
@@ -3066,6 +3068,19 @@ function assertEligibleForPermanentDelete(deletedAt?: string, itemLabel = "item"
   }
 }
 
+export function isPrescriptionOwnedByDoctor(
+  prescription: Pick<Prescription, "doctor" | "doctorId">,
+  user?: Pick<AuthUser, "userId" | "name" | "role"> | null,
+): boolean {
+  if (!user || user.role !== "doctor") return true;
+  if (prescription.doctorId && user.userId) {
+    return prescription.doctorId === user.userId;
+  }
+  const rxDoc = (prescription.doctor || "").replace(/^Dr\.?\s+/i, "").trim().toLowerCase();
+  const userDoc = (user.name || "").replace(/^Dr\.?\s+/i, "").trim().toLowerCase();
+  return Boolean(rxDoc && userDoc && rxDoc === userDoc);
+}
+
 export function isPatientTreated(
   patient: Patient,
   appointments: Appointment[] = [],
@@ -3325,7 +3340,7 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
       : clinicAppointments;
     const activeClinicPrescriptions = clinicPrescriptions.filter((prescription) => !prescription.deletedAt);
     const prescriptions = user?.role === "doctor"
-      ? activeClinicPrescriptions.filter(prescription => prescription.doctor === user.name)
+      ? activeClinicPrescriptions.filter((prescription) => isPrescriptionOwnedByDoctor(prescription, user))
       : activeClinicPrescriptions;
 
     const validClinicIds = new Set(state.clinics.map((c) => c.id));
@@ -3717,9 +3732,17 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
         const permDeletedPrescriptions = new Set(loadPermDeletedPrescriptionsFromStorage());
 
         if (repository) {
-          const result = await repository.listPrescriptions(input);
+          const result = await repository.listPrescriptions(
+            user.role === "doctor"
+              ? { ...input, doctorId: user.userId }
+              : input,
+          );
           const filteredRows = result.rows.filter(
-            (pr) => !pr.deletedAt && !softDeletedPrescriptions[pr.id] && !permDeletedPrescriptions.has(pr.id),
+            (pr) =>
+              !pr.deletedAt &&
+              !softDeletedPrescriptions[pr.id] &&
+              !permDeletedPrescriptions.has(pr.id) &&
+              isPrescriptionOwnedByDoctor(pr, user),
           );
           return {
             ...result,
@@ -4094,7 +4117,7 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
               qualification: input.qualification,
               medicalRegistrationNumber: input.medicalRegistrationNumber,
               experienceYears: input.experienceYears,
-              consultationFee: input.consultationFee,
+              consultationFee: input.consultationFee ?? 0,
               workingHours: input.workingHours,
               notes: input.notes,
             },
@@ -4113,7 +4136,7 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
                   qualification: input.qualification,
                   medicalRegistrationNumber: input.medicalRegistrationNumber,
                   experienceYears: input.experienceYears,
-                  consultationFee: input.consultationFee,
+                  consultationFee: input.consultationFee ?? 0,
                   workingHours: input.workingHours,
                   notes: input.notes,
                 },
@@ -4125,6 +4148,14 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
           }
           const doctor: Doctor = {
             ...input,
+            specialty: input.specialty?.trim() || "General Medicine",
+            gender: input.gender || undefined,
+            qualification: input.qualification.trim(),
+            medicalRegistrationNumber: input.medicalRegistrationNumber?.trim() || undefined,
+            experienceYears: input.experienceYears,
+            consultationFee: input.consultationFee ?? 0,
+            workingHours: input.workingHours?.trim() || undefined,
+            notes: input.notes?.trim() || undefined,
             id: createId("DR"),
             clinicId: targetHospitalId,
             patients: 0,
@@ -4846,42 +4877,73 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
       },
       resetUserPassword: async (email: string, newPassword: string) => {
         const actor = requireUser(user, "people.manage");
-        if (actor.role !== "super_admin") {
-          throw new Error("Only super admin can reset passwords");
+        if (actor.role !== "super_admin" && actor.role !== "clinic_admin") {
+          throw new Error("Only administrators can reset passwords");
+        }
+        if (newPassword.length < 8) {
+          throw new Error("Password must be at least 8 characters long");
         }
 
         const cleanEmail = email.trim().toLowerCase();
-        const targetMember = state.staffMembers.find(
-          (m) => m.email?.trim().toLowerCase() === cleanEmail
-        );
+        const targetMember =
+          state.staffMembers.find(
+            (m) =>
+              m.email?.trim().toLowerCase() === cleanEmail &&
+              (actor.role === "super_admin" || !actor.clinicId || m.clinicId === actor.clinicId),
+          ) ??
+          state.staffMembers.find(
+            (m) => m.email?.trim().toLowerCase() === cleanEmail,
+          );
 
-        if (supabaseConfig.configured) {
+        if (actor.role === "clinic_admin") {
+          if (!targetMember) {
+            throw new Error("User not found in your clinic");
+          }
+          if (targetMember.role === "super_admin") {
+            throw new Error("Clinical admin cannot reset Super Admin passwords");
+          }
+          if (targetMember.clinicId && actor.clinicId && targetMember.clinicId !== actor.clinicId) {
+            throw new Error("You can only reset passwords for users within your clinic");
+          }
+        }
+
+        if (supabaseConfig.configured && !supabaseConfig.demoMode) {
           const supabase = getSupabaseBrowserClient();
           let rpcSuccess = false;
+          let shouldTryTokenFallback = false;
 
-          try {
-            const { data, error } = await supabase.rpc("admin_reset_user_password", {
-              p_email: cleanEmail,
-              p_new_password: newPassword,
-            });
+          const { data, error } = await supabase.rpc("admin_reset_user_password", {
+            p_email: cleanEmail,
+            p_new_password: newPassword,
+          });
 
-            if (!error && data) {
-              const res = data as { success?: boolean; error?: string };
-              if (res.success !== false) {
-                rpcSuccess = true;
-              }
-            } else if (error) {
-              console.warn("[SuperAdminPasswordReset] admin_reset_user_password RPC not yet applied in remote DB:", error.message);
+          if (!error && data) {
+            const res = data as { success?: boolean; error?: string };
+            if (res.success === false) {
+              throw new Error(res.error || "Failed to update user password");
             }
-          } catch (rpcErr) {
-            console.warn("[SuperAdminPasswordReset] RPC call failed:", rpcErr);
+            rpcSuccess = true;
+          } else if (error) {
+            const msg = error.message || "";
+            const isMissingFn =
+              error.code === "42883" ||
+              error.code === "PGRST202" ||
+              msg.includes("Could not find the function") ||
+              msg.includes("does not exist");
+            if (isMissingFn) {
+              shouldTryTokenFallback = true;
+            } else {
+              throw toSafeBackendError(error, "Unable to reset user password");
+            }
           }
 
-          // If the new RPC is not yet migrated on the remote Supabase instance,
-          // try fallback via invite_tokens + activate_invited_user or create_staff_invite_token
-          if (!rpcSuccess) {
+          if (!rpcSuccess && shouldTryTokenFallback) {
             try {
-              // 1. Check if there is an existing invite token for this user
+              const targetHospitalId =
+                actor.role === "clinic_admin"
+                  ? actor.clinicId || targetMember?.clinicId || null
+                  : targetMember?.clinicId || null;
+
               const { data: tokens } = await supabase
                 .from("invite_tokens")
                 .select("token")
@@ -4891,23 +4953,22 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
 
               let tokenToActivate = tokens?.[0]?.token;
 
-              // 2. If no token exists, create one via existing RPC
               if (!tokenToActivate) {
                 const { data: createdTokenData } = await supabase.rpc("create_staff_invite_token", {
                   p_email: cleanEmail,
                   p_full_name: targetMember?.name || cleanEmail.split("@")[0],
-                  p_role_code: targetMember?.role || "clinic_admin",
-                  p_hospital_id: targetMember?.clinicId || null,
+                  p_role_code: targetMember?.role || "doctor",
+                  p_hospital_id: targetHospitalId,
                 });
 
                 if (createdTokenData) {
-                  tokenToActivate = typeof createdTokenData === "string" 
-                    ? createdTokenData 
-                    : (createdTokenData as Record<string, string>)?.token;
+                  tokenToActivate =
+                    typeof createdTokenData === "string"
+                      ? createdTokenData
+                      : (createdTokenData as Record<string, string>)?.token;
                 }
               }
 
-              // 3. If we have a token, call activate_invited_user to securely update the user's encrypted password
               if (tokenToActivate) {
                 const { data: actData, error: actErr } = await supabase.rpc("activate_invited_user", {
                   p_token: tokenToActivate,
@@ -4922,12 +4983,18 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
                 }
               }
             } catch (fallbackErr) {
-              console.warn("[SuperAdminPasswordReset] Supabase token activation fallback warning:", fallbackErr);
+              console.warn("[AdminPasswordReset] Supabase token activation fallback warning:", fallbackErr);
             }
+          }
+
+          if (!rpcSuccess) {
+            throw new Error(
+              "Database update required: run the latest SQL migration in Supabase SQL Editor and retry password reset",
+            );
           }
         }
 
-        // Always sync to registered account storage so demo / offline / fallback login succeeds
+        // Sync to local account storage so fallback/offline/demo login matches
         updateRegisteredPassword(cleanEmail, newPassword, {
           name: targetMember?.name,
           role: targetMember?.role,

@@ -439,8 +439,10 @@ function ClinicSettings() {
       if (resolvedExp) setDocExperienceYears(resolvedExp);
       const resolvedPhone = dAny?.phone || cached?.phone || user?.phone || "";
       if (resolvedPhone) setDocPhone(resolvedPhone);
-      const resolvedFee = dAny?.consultationFee ?? cached?.consultationFee ?? 0;
-      if (resolvedFee) setDocConsultationFee(resolvedFee);
+      const resolvedFee = dAny?.consultationFee ?? cached?.consultationFee;
+      if (resolvedFee !== undefined && resolvedFee !== null) {
+        setDocConsultationFee(Number(resolvedFee) || 0);
+      }
       const resolvedHours = dAny?.workingHours || cached?.workingHours || "";
       if (resolvedHours) setDocWorkingHours(resolvedHours);
       const resolvedNotes = dAny?.notes || cached?.notes || "";

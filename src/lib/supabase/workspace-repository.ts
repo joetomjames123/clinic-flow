@@ -436,6 +436,7 @@ export class SupabaseWorkspaceRepository implements WorkspaceRepository {
         clinicId: row.hospital_id,
         patientId: row.patient_id,
         patient: patientById.get(row.patient_id)?.name ?? relatedPatientName(row),
+        doctorId: row.prescriber_user_id,
         doctor: doctorById.get(row.prescriber_user_id)?.name ?? "Unknown doctor",
         date: (row.signed_at || row.created_at).slice(0, 10),
         diagnosis: encounter?.diagnoses?.[0] ?? "Not recorded",
@@ -668,6 +669,7 @@ export class SupabaseWorkspaceRepository implements WorkspaceRepository {
       .order("created_at", { ascending: false })
       .range(offset, offset + limit - 1);
     if (input.patientId) query = query.eq("patient_id", input.patientId);
+    if (input.doctorId) query = query.eq("prescriber_user_id", input.doctorId);
     if (input.recordId) query = query.eq("id", input.recordId);
 
     const [result, doctorById] = await Promise.all([query, this.loadDoctorNames()]);
@@ -680,6 +682,7 @@ export class SupabaseWorkspaceRepository implements WorkspaceRepository {
           clinicId: row.hospital_id,
           patientId: row.patient_id,
           patient: relatedPatientName(row),
+          doctorId: row.prescriber_user_id,
           doctor: doctorById.get(row.prescriber_user_id) ?? "Unknown doctor",
           date: (row.signed_at || row.created_at).slice(0, 10),
           diagnosis: encounter?.diagnoses?.[0] ?? "Not recorded",
@@ -941,8 +944,8 @@ export class SupabaseWorkspaceRepository implements WorkspaceRepository {
             p_gender: "gender" in input && input.gender ? input.gender : null,
             p_qualification: "qualification" in input && input.qualification ? input.qualification : null,
             p_medical_registration_number: "medicalRegistrationNumber" in input && input.medicalRegistrationNumber ? input.medicalRegistrationNumber : null,
-            p_experience_years: "experienceYears" in input && input.experienceYears ? Number(input.experienceYears) : null,
-            p_consultation_fee: "consultationFee" in input && input.consultationFee ? Number(input.consultationFee) : null,
+            p_experience_years: "experienceYears" in input && input.experienceYears !== undefined && input.experienceYears !== null ? Number(input.experienceYears) : null,
+            p_consultation_fee: "consultationFee" in input && input.consultationFee !== undefined && input.consultationFee !== null ? Number(input.consultationFee) : null,
             p_working_hours: "workingHours" in input && input.workingHours ? input.workingHours : null,
             p_notes: "notes" in input && input.notes ? input.notes : null,
           }
@@ -1506,7 +1509,10 @@ export class SupabaseWorkspaceRepository implements WorkspaceRepository {
         .from("staff_memberships")
         .update(membershipPayload)
         .eq("user_id", input.id);
-      if (memberError) console.warn("Failed to update staff_memberships directly:", memberError);
+      if (memberError) {
+        console.warn("Failed to update staff_memberships directly:", memberError);
+        throwIfError(memberError);
+      }
     }
   }
 

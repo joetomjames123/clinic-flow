@@ -35,6 +35,7 @@ export interface RecordPageInput {
   limit?: number;
   offset?: number;
   patientId?: string;
+  doctorId?: string;
   recordId?: string;
   date?: string;
   scope?: "my" | "all";
