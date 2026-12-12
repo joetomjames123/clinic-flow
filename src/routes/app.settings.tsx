@@ -340,8 +340,15 @@ function PlatformSettings() {
 /* ----------------- Clinic Admin / Doctor / Receptionist ----------------- */
 function ClinicSettings() {
   const { user, updateCurrentUserProfile } = useAuth();
-  const { doctors, receptionists, staffMembers, updateStaff } = useWorkspaceData();
+  const { clinics, doctors, receptionists, staffMembers, updateStaff, updateClinic } = useWorkspaceData();
   const canEditClinic = user?.role === "clinic_admin";
+  const currentClinic =
+    clinics.find((c) => c.id === user?.clinicId || c.shortId === user?.clinicId) ||
+    (user?.clinic
+      ? clinics.find((c) => c.name.trim().toLowerCase() === user.clinic?.trim().toLowerCase())
+      : undefined) ||
+    clinics[0] ||
+    null;
 
   // Identify matching record for Doctor or Receptionist
   const doctorProfile = user?.role === "doctor"
@@ -418,7 +425,40 @@ function ClinicSettings() {
   const [genericName, setGenericName] = useState("");
   const [genericPhone, setGenericPhone] = useState("");
 
+  // Clinic profile state (Clinic Admin)
+  const [clinicName, setClinicName] = useState("");
+  const [clinicCity, setClinicCity] = useState("");
+  const [clinicPhone, setClinicPhone] = useState("");
+  const [clinicEmail, setClinicEmail] = useState("");
+  const [clinicAddress, setClinicAddress] = useState("");
+  const [savingClinic, setSavingClinic] = useState(false);
+
   const [savingAccount, setSavingAccount] = useState(false);
+
+  useEffect(() => {
+    const resolvedName = currentClinic?.name || user?.clinic || "";
+    const resolvedCity = currentClinic?.city && currentClinic.city !== "Not set" ? currentClinic.city : "";
+    const resolvedPhone = currentClinic?.phone || "";
+    const resolvedEmail = currentClinic?.email || "";
+    const resolvedAddress =
+      currentClinic?.address && currentClinic.address !== "Not set"
+        ? currentClinic.address
+        : resolvedCity;
+
+    setClinicName(resolvedName);
+    setClinicCity(resolvedCity);
+    setClinicPhone(resolvedPhone);
+    setClinicEmail(resolvedEmail);
+    setClinicAddress(resolvedAddress);
+  }, [
+    currentClinic?.id,
+    currentClinic?.name,
+    currentClinic?.city,
+    currentClinic?.phone,
+    currentClinic?.email,
+    currentClinic?.address,
+    user?.clinic,
+  ]);
 
   useEffect(() => {
     if (user?.role === "doctor") {
@@ -459,9 +499,44 @@ function ClinicSettings() {
     } else {
       const resolvedName = user?.name || "";
       if (resolvedName) setGenericName(resolvedName);
-      setGenericPhone((prev) => (prev ? prev : "+46 70 884 1100"));
+      setGenericPhone((prev) => (prev ? prev : ((user as { phone?: string } | null)?.phone || "")));
     }
   }, [user, doctorProfile, receptionistProfile]);
+
+  const handleSaveClinic = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!clinicName.trim()) {
+      toast.error("Clinic name is required");
+      return;
+    }
+    if (!currentClinic?.id) {
+      toast.error("Clinic record could not be loaded");
+      return;
+    }
+    setSavingClinic(true);
+    try {
+      const nextName = clinicName.trim();
+      const nextCity = clinicCity.trim() || currentClinic.city || "Not set";
+      await updateClinic({
+        id: currentClinic.id,
+        name: nextName,
+        city: nextCity,
+        phone: clinicPhone.trim() || undefined,
+        email: clinicEmail.trim() || undefined,
+        address: clinicAddress.trim() || undefined,
+        logoName: currentClinic.logoName,
+        adminName: currentClinic.adminName,
+        adminEmail: currentClinic.adminEmail,
+        adminPhone: currentClinic.adminPhone,
+      });
+      updateCurrentUserProfile?.({ clinic: nextName });
+      toast.success("Clinic profile updated successfully");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to update clinic profile");
+    } finally {
+      setSavingClinic(false);
+    }
+  };
 
   const handleSaveAccount = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -580,22 +655,81 @@ function ClinicSettings() {
 
         {canEditClinic && (
           <TabsContent value="clinic" className="mt-4 grid gap-6 lg:grid-cols-3">
-            <div className="lg:col-span-2 rounded-2xl border bg-card p-6 shadow-soft space-y-4">
+            <form onSubmit={handleSaveClinic} className="lg:col-span-2 rounded-2xl border bg-card p-6 shadow-soft space-y-4">
               <h3 className="font-display text-base font-semibold">Clinic profile</h3>
               <div className="grid grid-cols-2 gap-3">
-                <div className="space-y-1.5 col-span-2"><Label>Clinic name</Label><Input className="h-11 rounded-xl" defaultValue={user?.clinic} /></div>
-                <div className="space-y-1.5"><Label>Phone</Label><Input className="h-11 rounded-xl" defaultValue="+46 8 555 0123" /></div>
-                <div className="space-y-1.5"><Label>Email</Label><Input className="h-11 rounded-xl" defaultValue="hello@northwood.health" /></div>
-                <div className="space-y-1.5 col-span-2"><Label>Address</Label><Textarea rows={2} className="rounded-xl" defaultValue="Kungsgatan 32, 111 35 Stockholm, Sweden" /></div>
+                <div className="space-y-1.5 col-span-2">
+                  <Label>Clinic name</Label>
+                  <Input
+                    className="h-11 rounded-xl"
+                    value={clinicName}
+                    onChange={(e) => setClinicName(e.target.value)}
+                    placeholder="Enter clinic name"
+                    required
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label>Phone</Label>
+                  <Input
+                    className="h-11 rounded-xl"
+                    value={clinicPhone}
+                    onChange={(e) => setClinicPhone(e.target.value)}
+                    placeholder="Clinic phone number"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label>Email</Label>
+                  <Input
+                    type="email"
+                    className="h-11 rounded-xl"
+                    value={clinicEmail}
+                    onChange={(e) => setClinicEmail(e.target.value)}
+                    placeholder="Clinic email address"
+                  />
+                </div>
+                <div className="space-y-1.5 col-span-2">
+                  <Label>Location / City</Label>
+                  <Input
+                    className="h-11 rounded-xl"
+                    value={clinicCity}
+                    onChange={(e) => setClinicCity(e.target.value)}
+                    placeholder="City or location"
+                  />
+                </div>
+                <div className="space-y-1.5 col-span-2">
+                  <Label>Address</Label>
+                  <Textarea
+                    rows={2}
+                    className="rounded-xl"
+                    value={clinicAddress}
+                    onChange={(e) => setClinicAddress(e.target.value)}
+                    placeholder="Clinic street address"
+                  />
+                </div>
               </div>
-              <Button onClick={() => toast.success("Saved")}>Save changes</Button>
-            </div>
+              <Button type="submit" disabled={savingClinic}>
+                {savingClinic ? "Saving..." : "Save changes"}
+              </Button>
+            </form>
             <div className="rounded-2xl border bg-card p-6 shadow-soft">
               <h3 className="font-display text-base font-semibold">Clinic logo</h3>
               <div className="mt-4 grid place-items-center aspect-square rounded-xl border-2 border-dashed bg-muted/30">
-                <div className="grid h-20 w-20 place-items-center rounded-2xl bg-primary text-primary-foreground font-display text-2xl font-bold">{user?.clinicLogo}</div>
+                <div className="grid h-20 w-20 place-items-center rounded-2xl bg-primary text-primary-foreground font-display text-2xl font-bold">
+                  {(
+                    currentClinic?.logoName ||
+                    clinicName
+                      .trim()
+                      .split(/\s+/)
+                      .map((w) => w[0])
+                      .join("")
+                      .slice(0, 2)
+                      .toUpperCase() ||
+                    user?.clinicLogo ||
+                    "CF"
+                  )}
+                </div>
               </div>
-              <Button variant="outline" className="mt-3 w-full">Upload new logo</Button>
+              <Button type="button" variant="outline" className="mt-3 w-full" onClick={() => toast.info("Clinic logo upload coming soon")}>Upload new logo</Button>
             </div>
           </TabsContent>
         )}

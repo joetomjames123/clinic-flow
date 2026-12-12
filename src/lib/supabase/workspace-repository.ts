@@ -405,6 +405,7 @@ export class SupabaseWorkspaceRepository implements WorkspaceRepository {
         role: row.role_code,
         employeeNumber: row.employee_number,
         status: row.status || (row.active === false ? "Inactive" : "Invited"),
+        invitedAt: row.invited_at || undefined,
         deletedAt: row.deleted_at || (row.active === false ? new Date().toISOString() : undefined),
       };
     });
@@ -870,7 +871,8 @@ export class SupabaseWorkspaceRepository implements WorkspaceRepository {
       hospitalId = hospital?.id ?? "";
     }
 
-    let setupUrl: string | undefined;
+    let setupUrl = "";
+    let inviteToken: string | undefined;
 
     let clinicName = "ClinicFlow";
     let clinicAddress: string | undefined;
@@ -923,6 +925,12 @@ export class SupabaseWorkspaceRepository implements WorkspaceRepository {
       await throwIfFunctionError(error);
       if (data && typeof data.setupUrl === "string") {
         setupUrl = data.setupUrl;
+        if (typeof data.userId === "string" && data.userId.trim()) {
+          inviteToken = data.userId.trim();
+        } else {
+          const match = setupUrl.match(/[?&]token=([^&]+)/);
+          if (match?.[1]) inviteToken = decodeURIComponent(match[1]).trim();
+        }
       }
     } catch (err) {
       console.warn("Edge function invite-staff failed, falling back to local token:", err);
@@ -973,7 +981,8 @@ export class SupabaseWorkspaceRepository implements WorkspaceRepository {
           }
 
           if (extractedToken) {
-            setupUrl = `${getAppBaseUrl()}/setup?token=${extractedToken.trim()}`;
+            inviteToken = extractedToken.trim();
+            setupUrl = `${getAppBaseUrl()}/setup?token=${inviteToken}`;
           }
         }
       } catch (rpcErr) {
@@ -990,6 +999,7 @@ export class SupabaseWorkspaceRepository implements WorkspaceRepository {
       }
       const fallbackToken = (globalThis.crypto?.randomUUID?.().replace(/-/g, "") ?? Math.random().toString(36).slice(2)) +
         (globalThis.crypto?.randomUUID?.().replace(/-/g, "") ?? Math.random().toString(36).slice(2));
+      inviteToken = fallbackToken;
       const origin = getAppBaseUrl();
       setupUrl = `${origin}/setup?token=${fallbackToken}`;
 
@@ -1010,17 +1020,21 @@ export class SupabaseWorkspaceRepository implements WorkspaceRepository {
       });
     }
 
-    const roleTitles: Record<string, string> = {
-      super_admin: "Super Admin",
-      clinic_admin: "Clinical Admin",
-      doctor: "Doctor",
-      receptionist: "Receptionist",
-    };
-
-    let emailSent = false;
-    let emailId: string | undefined;
-    let emailError: string | undefined;
-    let membership: StaffMember | undefined;
+    const emailSent = false;
+    const emailId: string | undefined = undefined;
+    const emailError: string | undefined = undefined;
+    const membership: StaffMember | undefined = setupUrl
+      ? {
+          id: inviteToken || randomKey(),
+          clinicId: roleCode === "super_admin" ? null : (hospitalId || null),
+          name: input.name.trim(),
+          email: input.email.trim().toLowerCase(),
+          phone: input.phone || "",
+          role: roleCode,
+          status: "Invited",
+          invitedAt: new Date().toISOString(),
+        }
+      : undefined;
 
     return { setupUrl, emailSent, emailId, emailError, membership };
   }
@@ -1179,20 +1193,49 @@ export class SupabaseWorkspaceRepository implements WorkspaceRepository {
 
   async updateClinic(input: ClinicInput) {
     if (!input.id) throw new Error("Clinic ID is required for update");
+    const configurationPatch: Record<string, string | null> = {
+      city: input.city,
+    };
+    if (input.email !== undefined) configurationPatch.email = input.email || null;
+    if (input.phone !== undefined) configurationPatch.phone = input.phone || null;
+    if (input.address !== undefined) configurationPatch.address = input.address || null;
+    if (input.logoName !== undefined) configurationPatch.logo_name = input.logoName || null;
+    if (input.adminName !== undefined) configurationPatch.admin_name = input.adminName || null;
+    if (input.adminEmail !== undefined) configurationPatch.admin_email = input.adminEmail || null;
+    if (input.adminPhone !== undefined) configurationPatch.admin_phone = input.adminPhone || null;
+
     const { error } = await this.client.rpc("update_platform_clinic", {
       p_hospital_id: input.id,
       p_name: input.name,
-      p_configuration: {
-        city: input.city,
-        email: input.email ?? null,
-        phone: input.phone ?? null,
-        address: input.address ?? null,
-        logo_name: input.logoName ?? null,
-        admin_name: input.adminName ?? null,
-        admin_email: input.adminEmail ?? null,
-        admin_phone: input.adminPhone ?? null,
-      },
+      p_configuration: configurationPatch,
     });
+
+    if (
+      error &&
+      (error.code === "42501" ||
+        error.message.toLowerCase().includes("platform administrator permission"))
+    ) {
+      const { data: existingHospital, error: fetchError } = await this.client
+        .from("hospitals")
+        .select("configuration")
+        .eq("id", input.id)
+        .maybeSingle();
+      throwIfError(fetchError);
+      const existingConfig =
+        existingHospital?.configuration && typeof existingHospital.configuration === "object"
+          ? (existingHospital.configuration as Record<string, unknown>)
+          : {};
+      const { error: directUpdateError } = await this.client
+        .from("hospitals")
+        .update({
+          name: input.name.trim(),
+          configuration: { ...existingConfig, ...configurationPatch },
+        })
+        .eq("id", input.id);
+      throwIfError(directUpdateError);
+      return;
+    }
+
     throwIfError(error);
   }
 

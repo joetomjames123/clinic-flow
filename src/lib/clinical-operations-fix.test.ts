@@ -340,3 +340,73 @@ test("clinical admins can reset passwords for clinic users and doctors only see 
   assert.match(migrationSource, /drop policy if exists prescriptions_select on public\.prescriptions/);
   assert.match(migrationSource, /prescriber_user_id = auth\.uid\(\)/);
 });
+
+test("settings clinic profile loads and saves real clinic data without demo placeholders", async () => {
+  const settingsSource = await readFile(
+    new URL("../routes/app.settings.tsx", import.meta.url),
+    "utf8",
+  );
+  const workspaceSource = await readFile(
+    new URL("./workspace-data.tsx", import.meta.url),
+    "utf8",
+  );
+  const repositorySource = await readFile(
+    new URL("./supabase/workspace-repository.ts", import.meta.url),
+    "utf8",
+  );
+  const migrationSource = await readFile(
+    new URL(
+      "../../supabase/migrations/20261212110000_fix_clinic_profile_and_invited_staff_visibility.sql",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+
+  // Settings uses real clinic data rather than hardcoded Stockholm demo values
+  assert.doesNotMatch(settingsSource, /\+46 8 555 0123/);
+  assert.doesNotMatch(settingsSource, /hello@northwood\.health/);
+  assert.doesNotMatch(settingsSource, /Kungsgatan 32/);
+  assert.match(settingsSource, /const currentClinic =/);
+  assert.match(settingsSource, /handleSaveClinic/);
+  assert.match(settingsSource, /await updateClinic\(/);
+
+  // Clinical admin can update their own clinic profile across provider, repository, and SQL
+  assert.match(workspaceSource, /requireUser\(user, "settings\.manage"\)/);
+  assert.match(repositorySource, /rpc\("update_platform_clinic"/);
+  assert.match(migrationSource, /create or replace function public\.update_platform_clinic/);
+  assert.match(migrationSource, /v_actor_role = 'clinic_admin'/);
+});
+
+test("invited staff appear immediately as Invited and track live activation status", async () => {
+  const workspaceSource = await readFile(
+    new URL("./workspace-data.tsx", import.meta.url),
+    "utf8",
+  );
+  const repositorySource = await readFile(
+    new URL("./supabase/workspace-repository.ts", import.meta.url),
+    "utf8",
+  );
+  const migrationSource = await readFile(
+    new URL(
+      "../../supabase/migrations/20261212110000_fix_clinic_profile_and_invited_staff_visibility.sql",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+
+  // Invite paths clear stale deletion entries, record invite timestamp, and dispatch staff.invited immediately
+  assert.match(workspaceSource, /createDoctor:[\s\S]*?clearStaleStaffDeletionForInvite\([\s\S]*?type:\s*"staff\.invited"/);
+  assert.match(workspaceSource, /createReceptionist:[\s\S]*?clearStaleStaffDeletionForInvite\([\s\S]*?type:\s*"staff\.invited"/);
+  assert.match(workspaceSource, /inviteSuperAdmin:[\s\S]*?clearStaleStaffDeletionForInvite\([\s\S]*?type:\s*"staff\.invited"/);
+  assert.match(workspaceSource, /inviteClinicAdmin:[\s\S]*?clearStaleStaffDeletionForInvite\([\s\S]*?type:\s*"staff\.invited"/);
+
+  // Repository populates Invited membership metadata and invitedAt from list_current_staff
+  assert.match(repositorySource, /invitedAt:\s*row\.invited_at \|\| undefined/);
+  assert.match(repositorySource, /const membership: StaffMember \| undefined = setupUrl/);
+
+  // SQL list_current_staff exposes invited_at and supports people.read or people.manage
+  assert.match(migrationSource, /create function public\.list_current_staff\(\)/);
+  assert.match(migrationSource, /invited_at timestamptz/);
+  assert.match(migrationSource, /when invite\.expires_at <= now\(\) then 'Expired'[\s\S]*?else 'Invited'/);
+  assert.match(migrationSource, /when invited_user\.email_confirmed_at is null then 'Invited'[\s\S]*?else 'Active'/);
+});

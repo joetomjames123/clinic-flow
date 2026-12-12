@@ -2055,8 +2055,17 @@ function reducer(state: WorkspaceSnapshot, command: Command): WorkspaceSnapshot 
         command.value.clinicId,
         command.value.role,
       );
+      const nextMember: StaffMember = { ...command.value, invitedAt: now };
+      const nextKey = getStaffMemberKey(nextMember);
+      const nextEmailRoleKey = getStaffEmailRoleClinicKey(nextMember);
+      const remaining = state.staffMembers.filter((existing) => {
+        if (getStaffMemberKey(existing) === nextKey) return false;
+        const existingEmailRoleKey = getStaffEmailRoleClinicKey(existing);
+        if (nextEmailRoleKey && existingEmailRoleKey === nextEmailRoleKey) return false;
+        return true;
+      });
       return appendAudit(
-        { ...state, staffMembers: [{ ...command.value, invitedAt: now }, ...state.staffMembers] },
+        { ...state, staffMembers: [nextMember, ...remaining] },
         command.actor,
         `Invited ${command.value.role} ${command.value.email}`,
       );
@@ -3983,8 +3992,14 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
         return clinic;
       },
       updateClinic: async (input) => {
-        const actor = requireUser(user, "platform.clinics.manage");
         if (!input.id) throw new Error("Clinic ID is required");
+        const isClinicAdminSelf =
+          user?.role === "clinic_admin" &&
+          (user.clinicId === input.id ||
+            state.clinics.some((c) => c.id === input.id && (c.id === user.clinicId || c.shortId === user.clinicId)));
+        const actor = isClinicAdminSelf
+          ? requireUser(user, "settings.manage")
+          : requireUser(user, "platform.clinics.manage");
         dispatch({ type: "clinic.updated", value: input, actor });
         if (repository) {
           await repository.updateClinic(input);
@@ -4125,6 +4140,8 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
           );
           if (repository) {
             const res = await repository.createDoctor({ ...input, hospitalId: targetHospitalId });
+            const invitedAt = new Date().toISOString();
+            const doctorId = res.data?.id || input.email.trim().toLowerCase();
             if (res.data?.id) {
               saveStaffDetails(
                 res.data.id,
@@ -4143,6 +4160,22 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
                 input.email.trim().toLowerCase()
               );
             }
+            clearStaleStaffDeletionForInvite(input.email, targetHospitalId, "doctor", doctorId);
+            saveInvitedAt(doctorId, input.email, invitedAt, targetHospitalId, "doctor");
+            dispatch({
+              type: "staff.invited",
+              value: {
+                id: doctorId,
+                clinicId: targetHospitalId,
+                name: input.name.trim(),
+                email: input.email.trim().toLowerCase(),
+                phone: input.phone || "",
+                role: "doctor",
+                status: "Invited",
+                invitedAt,
+              },
+              actor,
+            });
             await refresh();
             return res;
           }
@@ -4192,6 +4225,8 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
           );
           if (repository) {
             const res = await repository.createReceptionist({ ...input, hospitalId: targetHospitalId });
+            const invitedAt = new Date().toISOString();
+            const recId = res.data?.id || input.email.trim().toLowerCase();
             if (res.data?.id) {
               saveStaffDetails(
                 res.data.id,
@@ -4203,6 +4238,22 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
                 input.email.trim().toLowerCase()
               );
             }
+            clearStaleStaffDeletionForInvite(input.email, targetHospitalId, "receptionist", recId);
+            saveInvitedAt(recId, input.email, invitedAt, targetHospitalId, "receptionist");
+            dispatch({
+              type: "staff.invited",
+              value: {
+                id: recId,
+                clinicId: targetHospitalId,
+                name: input.name.trim(),
+                email: input.email.trim().toLowerCase(),
+                phone: input.phone || "",
+                role: "receptionist",
+                status: "Invited",
+                invitedAt,
+              },
+              actor,
+            });
             await refresh();
             return res;
           }
@@ -4232,6 +4283,24 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
           }
           if (repository) {
             const res = await repository.inviteSuperAdmin(input);
+            const invitedAt = new Date().toISOString();
+            const staffId = res.data?.id || input.email.trim().toLowerCase();
+            clearStaleStaffDeletionForInvite(input.email, null, "super_admin", staffId);
+            saveInvitedAt(staffId, input.email, invitedAt, null, "super_admin");
+            dispatch({
+              type: "staff.invited",
+              value: {
+                id: staffId,
+                clinicId: null,
+                name: input.name.trim(),
+                email: input.email.trim().toLowerCase(),
+                phone: input.phone || "",
+                role: "super_admin",
+                status: "Invited",
+                invitedAt,
+              },
+              actor,
+            });
             await refresh();
             return res;
           }
@@ -4257,14 +4326,29 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
           if (!targetHospitalId) throw new Error("A hospital must be selected");
           if (repository) {
             const res = await repository.inviteClinicAdmin({ ...input, hospitalId: targetHospitalId });
+            const invitedAt = new Date().toISOString();
             clearStaleStaffDeletionForInvite(input.email, targetHospitalId, "clinic_admin", res.data.id);
             saveInvitedAt(
               res.data.id,
               input.email,
-              new Date().toISOString(),
+              invitedAt,
               targetHospitalId,
               "clinic_admin",
             );
+            dispatch({
+              type: "staff.invited",
+              value: {
+                id: res.data.id,
+                clinicId: targetHospitalId,
+                name: input.name.trim(),
+                email: input.email.trim().toLowerCase(),
+                phone: input.phone || "",
+                role: "clinic_admin",
+                status: "Invited",
+                invitedAt,
+              },
+              actor,
+            });
             await refresh();
             return res;
           }
@@ -5110,8 +5194,12 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
         }
 
         const invitedAt = new Date().toISOString();
-        saveInvitedAt(userId, target.email, invitedAt);
+        clearStaleStaffDeletionForInvite(target.email, target.clinicId, target.role, userId);
+        saveInvitedAt(userId, target.email, invitedAt, target.clinicId, target.role);
         dispatch({ type: "staff.invitation_resent", userId, actor, invitedAt });
+        if (repository) {
+          await refresh().catch(() => undefined);
+        }
 
         return {
           data: { ...target, status: "Invited" as const, invitedAt },
