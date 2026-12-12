@@ -187,8 +187,8 @@ function NewDoctor() {
 
       {/* Staff Created / Setup Link Dialog */}
       <Dialog open={Boolean(createdStaffInfo)} onOpenChange={(open) => { if (!open) { setCreatedStaffInfo(null); navigate({ to: "/app/doctors" }); } }}>
-        <DialogContent className="max-w-xl sm:max-w-xl w-[95vw]">
-          <DialogHeader>
+        <DialogContent className="max-w-2xl sm:max-w-2xl w-[95vw] max-h-[90vh] overflow-y-auto">
+          <DialogHeader className="min-w-0">
             <DialogTitle className={`flex items-center gap-2 ${createdStaffInfo?.emailError ? "text-amber-600" : "text-emerald-600"}`}>
               {createdStaffInfo?.emailError ? (
                 <>
@@ -200,7 +200,7 @@ function NewDoctor() {
                 </>
               )}
             </DialogTitle>
-            <DialogDescription className="space-y-2 pt-2 text-left">
+            <DialogDescription className="space-y-2 pt-2 text-left min-w-0">
               <p>
                 <strong>{createdStaffInfo?.staffName}</strong> has been added as a {createdStaffInfo?.roleTitle}.
               </p>
@@ -216,7 +216,7 @@ function NewDoctor() {
                 </div>
               ) : (
                 <div className="rounded-xl border border-emerald-500/30 bg-emerald-50/50 p-3 text-emerald-950 dark:bg-emerald-950/20 dark:text-emerald-200">
-                  <div className="flex items-center gap-2 font-medium text-xs">
+                  <div className="flex items-center gap-2 font-medium text-xs break-words">
                     <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
                     <span>Invitation email sent successfully to: <strong>{createdStaffInfo?.staffEmail}</strong></span>
                   </div>
@@ -228,18 +228,18 @@ function NewDoctor() {
             </DialogDescription>
           </DialogHeader>
 
-          <div className="space-y-4 py-2 text-left">
-            <div className="flex items-center justify-between">
+          <div className="min-w-0 space-y-4 py-2 text-left">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <Label className="text-xs font-semibold text-muted-foreground">24-Hour Password Generation Link</Label>
-              <span className="text-[11px] font-semibold text-amber-600 bg-amber-50 dark:bg-amber-950/30 px-2 py-0.5 rounded-full">
+              <span className="text-[11px] font-semibold text-amber-600 bg-amber-50 dark:bg-amber-950/30 px-2 py-0.5 rounded-full shrink-0">
                 Valid for 24 Hours
               </span>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex min-w-0 items-center gap-2">
               <Input
                 readOnly
                 value={createdStaffInfo?.setupUrl ?? ""}
-                className="h-10 font-mono text-xs bg-muted/50 rounded-xl"
+                className="h-10 min-w-0 flex-1 font-mono text-xs bg-muted/50 rounded-xl"
               />
               <Button type="button" size="sm" onClick={() => {
                 if (createdStaffInfo?.setupUrl) {
@@ -255,7 +255,7 @@ function NewDoctor() {
             </div>
           </div>
 
-          <DialogFooter className="flex-col sm:flex-row sm:items-center sm:justify-end gap-2 pt-2">
+          <DialogFooter className="min-w-0 flex-col sm:flex-row sm:flex-wrap sm:items-center sm:justify-end gap-2 sm:space-x-0 pt-2">
             {createdStaffInfo?.setupUrl && (
               <>
                 <Button
