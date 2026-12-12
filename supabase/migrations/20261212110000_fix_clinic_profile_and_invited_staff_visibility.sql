@@ -160,7 +160,7 @@ as $$
       end
     ) as deleted_at,
     case when membership.hospital_id = sr.hospital_id then membership.employee_number else null end as employee_number,
-    coalesce(sr.created_at, membership.created_at, profile.created_at) as invited_at
+    coalesce(sr.created_at, membership.joined_at, profile.created_at) as invited_at
   from public.staff_roles sr
   join public.hospitals h on h.id = sr.hospital_id
   join public.profiles profile on profile.id = sr.user_id
