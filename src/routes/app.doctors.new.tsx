@@ -120,27 +120,27 @@ function NewDoctor() {
   };
   return (
     <>
-      <PageHeader title="Add doctor" description="Invite a new practitioner to your clinic." />
-      <form onSubmit={submit} className="grid gap-6 lg:grid-cols-3">
-        <div className="lg:col-span-2 min-w-0 space-y-6">
+      <PageHeader title="Add doctor" description="Register a new practitioner in your clinic." />
+      <form onSubmit={submit} className="grid gap-6 xl:grid-cols-3">
+        <div className="xl:col-span-2 min-w-0 space-y-6">
           <section className="rounded-2xl border bg-card p-6 shadow-soft">
-            <div className="mb-4">
-              <h2 className="font-display text-base font-semibold">Doctor details</h2>
-              <p className="mt-0.5 text-xs text-muted-foreground">Required information to invite the doctor and send their login setup link.</p>
-            </div>
+            <h2 className="mb-4 font-display text-base font-semibold">Personal information</h2>
             <div className="grid grid-cols-1 gap-4 md:grid-cols-6">
-              <Field label="Full name *" span={3}>
-                <Input required className="h-11 rounded-xl" placeholder="Dr. Amelia Chen" value={name} onChange={event => setName(event.target.value)} />
+              <Field label="Full name *" span={4}><Input required className="h-11 rounded-xl" placeholder="Dr. Amelia Chen" value={name} onChange={event => setName(event.target.value)} /></Field>
+              <Field label="Gender (optional)" span={2}>
+                <Select value={gender} onValueChange={value => setGender(value as typeof gender)}>
+                  <SelectTrigger className="h-11 rounded-xl"><SelectValue placeholder="Select" /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="male">Male</SelectItem>
+                    <SelectItem value="female">Female</SelectItem>
+                    <SelectItem value="other">Other</SelectItem>
+                  </SelectContent>
+                </Select>
               </Field>
-              <Field label="Phone number *" span={3}>
-                <Input required type="tel" className="h-11 rounded-xl" placeholder="+91 98765 43210" value={phone} onChange={event => setPhone(event.target.value)} />
-              </Field>
-              <Field label="Email (login ID) *" span={3}>
-                <Input required type="email" value={email} onChange={e => setEmail(e.target.value)} className="h-11 rounded-xl" placeholder="amelia@clinic.com" />
-              </Field>
-              <Field label="Qualification *" span={3}>
-                <Input required value={qualification} onChange={event => setQualification(event.target.value)} className="h-11 rounded-xl" placeholder="MBBS, MD" />
-              </Field>
+              <Field label="Specialty (optional)" span={3}><Input className="h-11 rounded-xl" placeholder="General Medicine" value={specialty} onChange={event => setSpecialty(event.target.value)} /></Field>
+              <Field label="Qualification *" span={3}><Input required value={qualification} onChange={event => setQualification(event.target.value)} className="h-11 rounded-xl" placeholder="MBBS, MD" /></Field>
+              <Field label="Medical registration No. (optional)" span={3}><Input value={medicalRegistrationNumber} onChange={event => setMedicalRegistrationNumber(event.target.value)} className="h-11 rounded-xl" placeholder="MCI-123456" /></Field>
+              <Field label="Experience (years) (optional)" span={3}><Input min={0} max={80} type="number" value={experienceYears} onChange={event => setExperienceYears(event.target.value)} className="h-11 rounded-xl" placeholder="8" /></Field>
               {user?.role === "super_admin" && (
                 <Field label="Assign to Clinic / Hospital *" span={6}>
                   <Select value={hospitalId} onValueChange={setHospitalId}>
@@ -161,51 +161,26 @@ function NewDoctor() {
           </section>
 
           <section className="rounded-2xl border bg-card p-6 shadow-soft">
-            <div className="mb-4">
-              <h2 className="font-display text-base font-semibold">Additional practice details (Optional)</h2>
-              <p className="mt-0.5 text-xs text-muted-foreground">Fill only if needed. Unset consultation fee defaults to ₹0 when importing medicines.</p>
-            </div>
+            <h2 className="mb-1 font-display text-base font-semibold">Contact &amp; login credentials</h2>
+            <p className="mb-4 text-xs text-muted-foreground">A secure invitation link will be sent to the doctor so they can set a password.</p>
             <div className="grid grid-cols-1 gap-4 md:grid-cols-6">
-              <Field label="Specialty (optional)" span={3}>
-                <Input className="h-11 rounded-xl" placeholder="General Medicine" value={specialty} onChange={event => setSpecialty(event.target.value)} />
-              </Field>
-              <Field label="Gender (optional)" span={3}>
-                <Select value={gender} onValueChange={value => setGender(value as typeof gender)}>
-                  <SelectTrigger className="h-11 rounded-xl"><SelectValue placeholder="Select" /></SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="male">Male</SelectItem>
-                    <SelectItem value="female">Female</SelectItem>
-                    <SelectItem value="other">Other</SelectItem>
-                  </SelectContent>
-                </Select>
-              </Field>
-              <Field label="Medical registration No. (optional)" span={3}>
-                <Input value={medicalRegistrationNumber} onChange={event => setMedicalRegistrationNumber(event.target.value)} className="h-11 rounded-xl" placeholder="MCI-123456" />
-              </Field>
-              <Field label="Experience in years (optional)" span={3}>
-                <Input min={0} max={80} type="number" value={experienceYears} onChange={event => setExperienceYears(event.target.value)} className="h-11 rounded-xl" placeholder="e.g. 5" />
-              </Field>
-              <Field label="Consultation fee (₹) (optional)" span={3}>
-                <Input min={0} max={10000000} step="0.01" value={consultationFee} onChange={event => setConsultationFee(event.target.value)} type="number" className="h-11 rounded-xl" placeholder="0 (leave blank if not set)" />
-              </Field>
-              <Field label="Working hours (optional)" span={3}>
-                <Input value={workingHours} onChange={event => setWorkingHours(event.target.value)} className="h-11 rounded-xl" placeholder="9:00 AM – 5:00 PM" />
-              </Field>
-              <Field label="Notes (optional)" span={6}>
-                <Textarea value={notes} onChange={event => setNotes(event.target.value)} maxLength={2000} rows={2} className="rounded-xl" placeholder="Available on weekends, etc." />
-              </Field>
+              <Field label="Email (login ID) *" span={3}><Input required type="email" value={email} onChange={e => setEmail(e.target.value)} className="h-11 rounded-xl" placeholder="amelia@clinic.com" /></Field>
+              <Field label="Phone *" span={3}><Input required className="h-11 rounded-xl" placeholder="+91 98765 43210" value={phone} onChange={event => setPhone(event.target.value)} /></Field>
+              <Field label="Consultation fee (₹) (optional)" span={3}><Input min={0} max={10000000} step="0.01" value={consultationFee} onChange={event => setConsultationFee(event.target.value)} type="number" className="h-11 rounded-xl" placeholder="500" /></Field>
+              <Field label="Working hours (optional)" span={3}><Input value={workingHours} onChange={event => setWorkingHours(event.target.value)} className="h-11 rounded-xl" placeholder="9:00 AM – 5:00 PM" /></Field>
+              <Field label="Notes (optional)" span={6}><Textarea value={notes} onChange={event => setNotes(event.target.value)} maxLength={2000} rows={2} className="rounded-xl" placeholder="Available on weekends, etc." /></Field>
             </div>
           </section>
         </div>
 
-        <aside className="space-y-6">
+        <aside className="min-w-0 space-y-6">
           <section className="rounded-2xl border bg-card p-6 shadow-soft">
-            <h2 className="mb-3 font-display text-base font-semibold">Doctor photo (optional)</h2>
+            <h2 className="mb-3 font-display text-base font-semibold">Doctor photo</h2>
             <FileUploader label="Upload photo" accept="image/jpeg,image/png" hint="JPG or PNG · up to 5 MB" maxSizeBytes={5 * 1024 * 1024} onFile={setPhoto} />
           </section>
-          <div className="flex gap-2">
-            <Button type="button" variant="outline" className="flex-1 h-11" onClick={() => navigate({ to: "/app/doctors" })}>Cancel</Button>
-            <Button type="submit" className="flex-1 h-11" disabled={saving}>{saving ? "Inviting..." : "Invite doctor"}</Button>
+          <div className="flex flex-wrap gap-2">
+            <Button type="button" variant="outline" className="flex-1" onClick={() => navigate({ to: "/app/doctors" })}>Cancel</Button>
+            <Button type="submit" className="flex-1" disabled={saving}>{saving ? "Inviting..." : "Invite doctor"}</Button>
           </div>
         </aside>
       </form>

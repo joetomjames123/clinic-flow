@@ -254,6 +254,8 @@ test("doctor invite layout uses static grid spans with only name, phone, email, 
 
   // Static column classes so Tailwind v4 never strips responsive grid spans
   assert.match(doctorNewSource, /FIELD_SPAN_CLASS/);
+  assert.match(doctorNewSource, /xl:grid-cols-3/);
+  assert.match(doctorNewSource, /Personal information/);
   assert.doesNotMatch(doctorNewSource, /md:col-span-\$\{/);
 
   // Only Name, Phone, Email, and Qualification are validated as required
