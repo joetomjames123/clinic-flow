@@ -1,11 +1,17 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
-import { useState } from "react";
-import { CheckCircle2, Eye, Pencil, Send, Printer, Copy, Trash2 } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { CalendarRange, CheckCircle2, Copy, Eye, IndianRupee, Pencil, Printer, Send, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { PaginationFooter } from "@/components/data/pagination-footer";
 import { PageHeader } from "@/components/layout/page-header";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
+import {
+  BILLING_PERIOD_OPTIONS,
+  summarizeBills,
+  type BillingPeriod,
+} from "@/lib/billing-summary";
 import { Textarea } from "@/components/ui/textarea";
 import {
   Dialog,
@@ -42,7 +48,7 @@ export const Route = createFileRoute("/app/billing/")({ component: BillingPage }
 
 function BillingPage() {
   const { user } = useAuth();
-  const { patients, clinics, getPatient, listBills, updateBill, updateBillNotes, softDeleteBill } = useWorkspaceData();
+  const { bills: workspaceBills, patients, clinics, getPatient, listBills, updateBill, updateBillNotes, softDeleteBill } = useWorkspaceData();
   const {
     rows: bills,
     total,
@@ -53,6 +59,9 @@ function BillingPage() {
     error,
     refresh,
   } = useRecordPage(listBills);
+  const [selectedPeriod, setSelectedPeriod] = useState<BillingPeriod>("1m");
+  const [allClinicBills, setAllClinicBills] = useState<Bill[] | null>(null);
+  const [isLoadingSummary, setIsLoadingSummary] = useState(false);
   const [viewing, setViewing] = useState<Bill | null>(null);
   const [billToTrash, setBillToTrash] = useState<Bill | null>(null);
   const [isDeletingBill, setIsDeletingBill] = useState(false);
@@ -62,9 +71,66 @@ function BillingPage() {
   const [notesDraft, setNotesDraft] = useState("");
   const [isSavingNotes, setIsSavingNotes] = useState(false);
 
+  const isClinicAdmin = user?.role === "clinic_admin";
   const canEditNotes = user?.role === "clinic_admin" || user?.role === "receptionist" || user?.role === "super_admin";
   const canWriteBilling = user ? hasPermission(user.role, "billing.write") : false;
   const canDeleteBill = user?.role === "clinic_admin" || user?.role === "super_admin";
+
+  useEffect(() => {
+    if (!isClinicAdmin) {
+      setAllClinicBills(null);
+      return;
+    }
+
+    let cancelled = false;
+    const loadAllActiveBills = async () => {
+      setIsLoadingSummary(true);
+      try {
+        const collected: Bill[] = [];
+        let pageOffset = 0;
+        const pageSize = 100;
+        let expectedTotal = Infinity;
+
+        while (collected.length < expectedTotal && pageOffset < 5000) {
+          const page = await listBills({ limit: pageSize, offset: pageOffset });
+          if (cancelled) return;
+          collected.push(...page.rows);
+          expectedTotal = page.total;
+          if (page.rows.length < pageSize) break;
+          pageOffset += pageSize;
+        }
+
+        if (!cancelled) {
+          setAllClinicBills(collected);
+        }
+      } catch {
+        if (!cancelled) {
+          setAllClinicBills(null);
+        }
+      } finally {
+        if (!cancelled) {
+          setIsLoadingSummary(false);
+        }
+      }
+    };
+
+    void loadAllActiveBills();
+    return () => {
+      cancelled = true;
+    };
+  }, [isClinicAdmin, listBills, workspaceBills]);
+
+  const summarySourceBills = allClinicBills ?? workspaceBills;
+  const todaySummary = useMemo(
+    () => summarizeBills(summarySourceBills, "today"),
+    [summarySourceBills],
+  );
+  const periodSummary = useMemo(
+    () => summarizeBills(summarySourceBills, selectedPeriod),
+    [summarySourceBills, selectedPeriod],
+  );
+  const selectedPeriodLabel =
+    BILLING_PERIOD_OPTIONS.find((option) => option.value === selectedPeriod)?.label ?? "All Time";
 
   const copyBillDetails = (bill: Bill) => {
     const clinicCode = resolveClinicCode(bill.clinicId, clinics, user?.clinicId);
@@ -136,6 +202,7 @@ function BillingPage() {
       const billCode = formatInvoiceId(viewing.id, resolveClinicCode(viewing.clinicId, clinics, user?.clinicId));
       toast.success(`Invoice ${billCode} marked paid`);
       setViewing(null);
+      await refresh();
     } catch (cause) {
       toast.error(cause instanceof Error ? cause.message : "Unable to record the payment");
     } finally {
@@ -171,6 +238,113 @@ function BillingPage() {
         description="Invoices, payments and reconciliations."
         actions={canWriteBilling ? <Button asChild><Link to="/app/billing/new">Create bill</Link></Button> : null}
       />
+
+      {isClinicAdmin && (
+        <div className="mb-6 grid gap-4 lg:grid-cols-3">
+          <div className="rounded-2xl border bg-card p-5 shadow-soft flex flex-col justify-between">
+            <div>
+              <div className="flex items-center justify-between gap-3">
+                <div className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
+                  Today&apos;s Amount
+                </div>
+                <div className="grid h-9 w-9 place-items-center rounded-xl bg-primary-soft text-primary">
+                  <IndianRupee className="h-4 w-4" />
+                </div>
+              </div>
+              <div className="mt-3 font-display text-2xl font-bold tracking-tight tabular-nums">
+                INR {todaySummary.totalAmount.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+              </div>
+              <p className="mt-1 text-xs text-muted-foreground">
+                {todaySummary.invoiceCount} {todaySummary.invoiceCount === 1 ? "invoice" : "invoices"} today
+              </p>
+            </div>
+            <div className="mt-4 flex flex-wrap gap-3 border-t pt-3 text-xs">
+              <div>
+                <span className="text-muted-foreground">Paid: </span>
+                <span className="font-semibold text-success tabular-nums">
+                  INR {todaySummary.paidAmount.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </span>
+              </div>
+              <div>
+                <span className="text-muted-foreground">Pending: </span>
+                <span className="font-semibold tabular-nums">
+                  INR {todaySummary.pendingAmount.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div className="lg:col-span-2 rounded-2xl border bg-card p-5 shadow-soft">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <div className="grid h-8 w-8 place-items-center rounded-xl bg-primary-soft text-primary">
+                  <CalendarRange className="h-4 w-4" />
+                </div>
+                <div>
+                  <div className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
+                    Billing Summary ({selectedPeriodLabel})
+                  </div>
+                  <div className="text-xs text-muted-foreground">
+                    {isLoadingSummary
+                      ? "Refreshing billing totals..."
+                      : `${periodSummary.invoiceCount} active ${periodSummary.invoiceCount === 1 ? "invoice" : "invoices"}`}
+                  </div>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-1.5" role="group" aria-label="Billing amount period categories">
+                {BILLING_PERIOD_OPTIONS.map((option) => (
+                  <Button
+                    key={option.value}
+                    type="button"
+                    size="sm"
+                    variant={selectedPeriod === option.value ? "default" : "outline"}
+                    onClick={() => setSelectedPeriod(option.value)}
+                    className={cn(
+                      "h-8 rounded-lg px-2.5 text-xs",
+                      selectedPeriod === option.value ? "shadow-xs" : "text-muted-foreground",
+                    )}
+                  >
+                    {option.label}
+                  </Button>
+                ))}
+              </div>
+            </div>
+
+            <div className="mt-4 grid gap-3 sm:grid-cols-3">
+              <div className="rounded-xl bg-muted/40 px-3.5 py-2.5">
+                <div className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Total Amount</div>
+                <div className="mt-1 font-display text-xl font-bold tabular-nums">
+                  INR {periodSummary.totalAmount.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </div>
+              </div>
+              <div className="rounded-xl bg-muted/40 px-3.5 py-2.5">
+                <div className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Collected (Paid)</div>
+                <div className="mt-1 font-display text-xl font-bold text-success tabular-nums">
+                  INR {periodSummary.paidAmount.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </div>
+              </div>
+              <div className="rounded-xl bg-muted/40 px-3.5 py-2.5">
+                <div className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Pending</div>
+                <div className="mt-1 font-display text-xl font-bold tabular-nums">
+                  INR {periodSummary.pendingAmount.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </div>
+              </div>
+            </div>
+
+            {periodSummary.categoryTotals.length > 0 && (
+              <div className="mt-3 flex flex-wrap items-center gap-2 border-t pt-3">
+                <span className="text-xs font-medium text-muted-foreground">By category:</span>
+                {periodSummary.categoryTotals.map((entry) => (
+                  <Badge key={entry.category} variant="outline" className="font-normal tabular-nums">
+                    {entry.category}: INR {entry.amount.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </Badge>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       <div className="overflow-x-auto rounded-2xl border bg-card shadow-soft">
         <Table>
           <TableHeader>
