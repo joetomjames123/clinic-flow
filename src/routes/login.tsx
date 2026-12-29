@@ -50,7 +50,6 @@ function Login() {
     isDemoMode,
     passwordSetupRequired,
     login,
-    requestPasswordReset,
     updatePassword,
     completePasswordSetup,
   } = useAuth();
@@ -182,19 +181,7 @@ function Login() {
             </div>
 
             <div className="space-y-2">
-              <div className="flex items-center justify-between">
-                <Label htmlFor="password">Password</Label>
-                <ForgotPasswordDialog
-                  isDemoMode={isDemoMode}
-                  passwordSetupRequired={passwordSetupRequired}
-                  requestPasswordReset={requestPasswordReset}
-                  updatePassword={updatePassword}
-                  onPasswordSetupComplete={() => {
-                    completePasswordSetup();
-                    navigate({ to: "/app" });
-                  }}
-                />
-              </div>
+              <Label htmlFor="password">Password</Label>
               <div className="relative">
                 <Input
                   id="password"
@@ -233,6 +220,15 @@ function Login() {
             </p>
           </form>
 
+          <PasswordSetupDialog
+            passwordSetupRequired={passwordSetupRequired}
+            updatePassword={updatePassword}
+            onPasswordSetupComplete={() => {
+              completePasswordSetup();
+              navigate({ to: "/app" });
+            }}
+          />
+
           <div className="mt-8 rounded-xl border bg-muted/40 p-4 text-xs text-muted-foreground">
             {isDemoMode ? (
               <>
@@ -255,22 +251,16 @@ function Login() {
   );
 }
 
-function ForgotPasswordDialog({
-  isDemoMode,
+function PasswordSetupDialog({
   passwordSetupRequired,
-  requestPasswordReset,
   updatePassword,
   onPasswordSetupComplete,
 }: {
-  isDemoMode: boolean;
   passwordSetupRequired: boolean;
-  requestPasswordReset: (email: string) => Promise<void>;
   updatePassword: (password: string) => Promise<void>;
   onPasswordSetupComplete: () => void;
 }) {
   const [open, setOpen] = useState(false);
-  const [step, setStep] = useState<"request" | "reset">("request");
-  const [email, setEmail] = useState("");
   const [pw, setPw] = useState("");
   const [pw2, setPw2] = useState("");
   const [showPw, setShowPw] = useState(false);
@@ -278,45 +268,15 @@ function ForgotPasswordDialog({
 
   useEffect(() => {
     if (passwordSetupRequired) {
-      setStep("reset");
       setOpen(true);
     }
   }, [passwordSetupRequired]);
 
   const reset = () => {
-    setStep("request");
-    setEmail("");
     setPw("");
     setPw2("");
     setShowPw(false);
     setShowPw2(false);
-  };
-
-  const sendCode = async (e: React.FormEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-
-    if (!email.trim()) {
-      toast.error("Enter your email");
-      return;
-    }
-
-    try {
-      await requestPasswordReset(email);
-      toast.success(
-        isDemoMode
-          ? "Demo reset flow opened"
-          : "If the account exists, a secure reset link has been sent",
-      );
-      if (isDemoMode) {
-        setStep("reset");
-      } else {
-        setOpen(false);
-        reset();
-      }
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Unable to send reset link");
-    }
   };
 
   const savePw = async (e: React.FormEvent) => {
@@ -354,106 +314,70 @@ function ForgotPasswordDialog({
         if (!o) reset();
       }}
     >
-      <button
-        type="button"
-        onClick={() => setOpen(true)}
-        className="text-xs font-medium text-primary hover:underline"
-      >
-        Forgot password?
-      </button>
-
       <DialogContent className="max-w-md">
         <DialogHeader>
-          <DialogTitle>
-            {step === "request" ? "Reset your password" : "Set a new password"}
-          </DialogTitle>
+          <DialogTitle>Set a new password</DialogTitle>
           <DialogDescription>
-            {step === "request"
-              ? "Enter your work email and we'll send a secure reset link."
-              : `Choose a strong password with at least ${MIN_PASSWORD_LENGTH} characters, including upper and lowercase letters, a number and a symbol.`}
+            {`Choose a strong password with at least ${MIN_PASSWORD_LENGTH} characters, including upper and lowercase letters, a number and a symbol.`}
           </DialogDescription>
         </DialogHeader>
 
-        {step === "request" ? (
-          <form onSubmit={sendCode} className="space-y-3">
-            <div className="space-y-1.5">
-              <Label>Work email</Label>
+        <form onSubmit={savePw} className="space-y-3">
+          <div className="space-y-1.5">
+            <Label>New password</Label>
+            <div className="relative">
               <Input
-                type="email"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="you@clinic.com"
-                className="h-11 rounded-xl"
+                type={showPw ? "text" : "password"}
+                value={pw}
+                onChange={(e) => setPw(e.target.value)}
+                placeholder={`At least ${MIN_PASSWORD_LENGTH} characters`}
+                className="h-11 rounded-xl pr-11"
+                autoComplete="new-password"
                 autoFocus
               />
-            </div>
-            <DialogFooter>
-              <Button type="submit" className="w-full">
-                Send reset link
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="absolute right-1 top-1 h-9 w-9"
+                onClick={() => setShowPw((visible) => !visible)}
+                aria-label={showPw ? "Hide new password" : "Show new password"}
+                title={showPw ? "Hide new password" : "Show new password"}
+              >
+                {showPw ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
               </Button>
-            </DialogFooter>
-          </form>
-        ) : (
-          <form onSubmit={savePw} className="space-y-3">
-            <div className="space-y-1.5">
-              <Label>New password</Label>
-              <div className="relative">
-                <Input
-                  type={showPw ? "text" : "password"}
-                  value={pw}
-                  onChange={(e) => setPw(e.target.value)}
-                  placeholder={`At least ${MIN_PASSWORD_LENGTH} characters`}
-                  className="h-11 rounded-xl pr-11"
-                  autoComplete="new-password"
-                  autoFocus
-                />
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon"
-                  className="absolute right-1 top-1 h-9 w-9"
-                  onClick={() => setShowPw((visible) => !visible)}
-                  aria-label={showPw ? "Hide new password" : "Show new password"}
-                  title={showPw ? "Hide new password" : "Show new password"}
-                >
-                  {showPw ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                </Button>
-              </div>
             </div>
+          </div>
 
-            <div className="space-y-1.5">
-              <Label>Confirm new password</Label>
-              <div className="relative">
-                <Input
-                  type={showPw2 ? "text" : "password"}
-                  value={pw2}
-                  onChange={(e) => setPw2(e.target.value)}
-                  placeholder="Re-enter password"
-                  className="h-11 rounded-xl pr-11"
-                  autoComplete="new-password"
-                />
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon"
-                  className="absolute right-1 top-1 h-9 w-9"
-                  onClick={() => setShowPw2((visible) => !visible)}
-                  aria-label={showPw2 ? "Hide confirmation password" : "Show confirmation password"}
-                  title={showPw2 ? "Hide confirmation password" : "Show confirmation password"}
-                >
-                  {showPw2 ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                </Button>
-              </div>
-            </div>
-
-            <DialogFooter className="gap-2 sm:gap-2">
-              <Button type="button" variant="outline" onClick={() => setStep("request")}>
-                Back
+          <div className="space-y-1.5">
+            <Label>Confirm new password</Label>
+            <div className="relative">
+              <Input
+                type={showPw2 ? "text" : "password"}
+                value={pw2}
+                onChange={(e) => setPw2(e.target.value)}
+                placeholder="Re-enter password"
+                className="h-11 rounded-xl pr-11"
+                autoComplete="new-password"
+              />
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="absolute right-1 top-1 h-9 w-9"
+                onClick={() => setShowPw2((visible) => !visible)}
+                aria-label={showPw2 ? "Hide confirmation password" : "Show confirmation password"}
+                title={showPw2 ? "Hide confirmation password" : "Show confirmation password"}
+              >
+                {showPw2 ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
               </Button>
-              <Button type="submit">Update password</Button>
-            </DialogFooter>
-          </form>
-        )}
+            </div>
+          </div>
+
+          <DialogFooter>
+            <Button type="submit">Update password</Button>
+          </DialogFooter>
+        </form>
       </DialogContent>
     </Dialog>
   );
